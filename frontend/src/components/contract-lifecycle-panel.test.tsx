@@ -117,7 +117,7 @@ describe("ContractLifecyclePanel", () => {
       email: "owner@example.com",
       display_name: "演示管理员",
       roles: ["tenant_admin"],
-      permissions: ["project:read", "project:write", "project:approve"],
+      permissions: ["project:read", "project:write", "project:approve", "project:export"],
       tenant_name: "演示投标企业",
     });
     vi.mocked(apiFetch).mockImplementation(async (path: string) => {
@@ -182,5 +182,20 @@ describe("ContractLifecyclePanel", () => {
       expect(vi.mocked(apiFetchBlob)).toHaveBeenCalledWith("/contract-records/r1/export");
     });
     expect(document.querySelector('a[href*="/contract-records/r1/export"]')).toBeNull();
+  });
+
+  it("hides export ledger button when lacking project:export permission", async () => {
+    useAuthStore.getState().setSession("token", {
+      id: "u2",
+      tenant_id: "t1",
+      email: "engineer@example.com",
+      display_name: "标书工程师",
+      roles: ["bid_engineer"],
+      permissions: ["project:read", "project:write"],
+      tenant_name: "演示投标企业",
+    });
+    renderPanel();
+    await screen.findByText("某政务云运维合同");
+    expect(screen.queryByRole("button", { name: "导出台账（xlsx）" })).toBeNull();
   });
 });

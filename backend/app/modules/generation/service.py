@@ -59,10 +59,6 @@ from app.modules.knowledge.models import KnowledgeImage, KnowledgePack
 from app.modules.knowledge.template_access import (
     can_read_template_with_break_glass,
 )
-from app.modules.quota.policy import (
-    enforce_ai_piece_limit,
-    enforce_ai_word_limit,
-)
 from app.modules.projects.export_branding import (
     ExportBranding,
     apply_docx_branding,
@@ -74,6 +70,10 @@ from app.modules.projects.service import (
     get_matrix,
     get_project,
     load_assets_for_user,
+)
+from app.modules.quota.policy import (
+    enforce_ai_piece_limit,
+    enforce_ai_word_limit,
 )
 
 GENERATION_PROMPT_VERSION = "gen-v1"

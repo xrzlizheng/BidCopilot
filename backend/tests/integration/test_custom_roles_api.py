@@ -68,6 +68,20 @@ async def test_custom_role_crud_and_assignment() -> None:
             )
             assert escalation.status_code == 422
 
+            unknown_create = await client.post(
+                "/api/v1/roles",
+                json={"name": "未知能力", "permissions": ["knowledge:fly"]},
+                headers=admin,
+            )
+            assert unknown_create.status_code == 422
+
+            unknown_patch = await client.patch(
+                f"/api/v1/roles/{role_id}",
+                json={"permissions": ["knowledge:fly"]},
+                headers=admin,
+            )
+            assert unknown_patch.status_code == 422
+
             assigned_delete = await client.delete(
                 f"/api/v1/roles/{role_id}", headers=admin
             )

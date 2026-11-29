@@ -1150,6 +1150,7 @@ async def post_policy_qa(
     """7.1 制度口径问答：知识库加权召回 + LLM 引用作答，无来源不编造。"""
     from app.modules.knowledge.kb import search as kb_search
 
+    await get_project(session, user.tenant_id, project_id)
     question = body.question.strip()
     if not question:
         raise ValidationAppError("问题不能为空")
@@ -1185,5 +1186,4 @@ async def post_policy_qa(
         str(project_id),
         {"question": question[:200], "sources": len(sources)},
     )
-    await session.commit()
     return {"answer": answer, "sources": sources}

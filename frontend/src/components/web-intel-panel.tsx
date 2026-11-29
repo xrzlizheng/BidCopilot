@@ -6,6 +6,7 @@ import { Globe, Search } from "lucide-react";
 
 import { Badge, Button, Card, EmptyState, Input, Select } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
+import { safeHttpUrl } from "@/lib/safe-html";
 import type { WebSearchResponse } from "@/lib/types";
 
 type AiStatus = {
@@ -96,16 +97,22 @@ export function WebIntelPanel() {
               />
           ) : (
             <ul className="divide-y divide-slate-100">
-              {search.data.results.map((item) => (
+              {search.data.results.map((item) => {
+                const safeItemUrl = safeHttpUrl(item.url);
+                return (
                 <li key={item.url} className="px-5 py-4">
-                  <a
-                    className="text-sm font-medium text-electric-600 hover:underline"
-                    href={item.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    {item.title}
-                  </a>
+                  {safeItemUrl ? (
+                    <a
+                      className="text-sm font-medium text-electric-600 hover:underline"
+                      href={safeItemUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {item.title}
+                    </a>
+                  ) : (
+                    <span className="text-sm font-medium text-slate-800">{item.title}</span>
+                  )}
                   <p className="mt-1 text-xs text-slate-400">{item.url}</p>
                   {item.snippet ? (
                     <p className="mt-1 text-sm leading-6 text-slate-600">{item.snippet}</p>
@@ -114,7 +121,8 @@ export function WebIntelPanel() {
                     <p className="mt-1 text-[11px] text-slate-400">发布线索：{item.published_at}</p>
                   ) : null}
                 </li>
-              ))}
+                );
+              })}
             </ul>
           )}
         </Card>

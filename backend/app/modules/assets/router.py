@@ -4,8 +4,9 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import NotFoundError, ValidationAppError
+from app.core.errors import ForbiddenError, NotFoundError, ValidationAppError
 from app.db.session import get_session
+from app.modules.access.service import AuthzService
 from app.modules.assets.field_policies import (
     apply_field_policies,
     delete_policy,
@@ -40,10 +41,44 @@ from app.modules.assets.service import (
     update_company,
 )
 from app.modules.audit.service import AuditService
-from app.modules.identity.deps import require_permission, require_permission_or_org
+from app.modules.identity.deps import (
+    get_current_user,
+    require_permission,
+    require_permission_or_org,
+)
 from app.modules.identity.schemas import CurrentUser
 
 router = APIRouter(prefix="/api/v1", tags=["assets"])
+
+
+def _has_any_asset_write_scope(user: CurrentUser) -> bool:
+    if AuthzService.can_capability(user, "asset:write").allow:
+        return True
+    if user.managed_org_unit_ids:
+        return True
+    return any(
+        AuthzService.can_capability_in_org(user, org_unit_id, "asset:write").allow
+        for org_unit_id, _ in user.org_capabilities
+    )
+
+
+async def _require_asset_write(
+    user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    if not _has_any_asset_write_scope(user):
+        raise ForbiddenError("missing permission: asset:write")
+    return user
+
+
+async def _require_asset_read_or_write(
+    user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    if _has_any_asset_write_scope(user) or AuthzService.can_capability(user, "asset:read").allow:
+        return user
+    for org_unit_id, _ in user.org_capabilities:
+        if AuthzService.can_capability_in_org(user, org_unit_id, "asset:read").allow:
+            return user
+    raise ForbiddenError("missing permission: asset:write")
 
 
 async def _audit(
@@ -256,7 +291,7 @@ async def import_asset_file(
 async def post_asset(
     kind: str,
     body: dict,
-    user: CurrentUser = Depends(require_permission_or_org("asset:read")),
+    user: CurrentUser = Depends(_require_asset_write),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     schema = CREATE_SCHEMAS.get(kind)
@@ -275,7 +310,7 @@ async def patch_asset(
     kind: str,
     asset_id: UUID,
     body: dict,
-    user: CurrentUser = Depends(require_permission_or_org("asset:read")),
+    user: CurrentUser = Depends(_require_asset_read_or_write),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     row = await update_asset(session, user, kind, asset_id, body)
@@ -289,7 +324,7 @@ async def patch_asset(
 async def remove_asset(
     kind: str,
     asset_id: UUID,
-    user: CurrentUser = Depends(require_permission_or_org("asset:read")),
+    user: CurrentUser = Depends(_require_asset_read_or_write),
     session: AsyncSession = Depends(get_session),
 ) -> None:
     await delete_asset(session, user, kind, asset_id)

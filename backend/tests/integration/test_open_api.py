@@ -10,6 +10,7 @@
 import hashlib
 import hmac
 import json
+import socket
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -225,6 +226,19 @@ def _capture_transport(
         return httpx.Response(status, json={"ok": True})
 
     return httpx.MockTransport(handler)
+
+
+@pytest.fixture(autouse=True)
+def _public_example_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """隔离本地 Fake-IP/离线 DNS 对 example.com 公网判定的影响，同时保留真实 SSRF 拦截。"""
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host == "example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 0))]
+        return orig_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _getaddrinfo)
 
 
 @pytest.mark.integration

@@ -463,6 +463,13 @@ async def test_policy_qa_requires_sources_and_answers() -> None:
             assert empty.status_code == 200
             assert empty.json()["sources"] == []
             assert "未找到" in empty.json()["answer"]
+
+            missing_project = await client.post(
+                f"/api/v1/projects/{uuid4()}/policy-qa",
+                json={"question": "差旅报销多久内提交？"},
+                headers=headers,
+            )
+            assert missing_project.status_code == 404
     finally:
         app.dependency_overrides.clear()
         await cleanup_tenants([tenant_id])

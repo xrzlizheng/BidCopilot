@@ -37,12 +37,12 @@ from app.modules.generation.llm_client import (
 from app.modules.generation.llm_json import JsonCallMeta, complete_json_object_ex
 from app.modules.generation.models import BidSection
 from app.modules.generation.service import LLMNotConfiguredError
+from app.modules.projects.models import ScoringItem
+from app.modules.projects.service import get_latest_constraint, get_matrix, get_project
 from app.modules.quota.policy import (
     enforce_ai_piece_limit,
     enforce_ai_word_limit,
 )
-from app.modules.projects.models import ScoringItem
-from app.modules.projects.service import get_latest_constraint, get_matrix, get_project
 
 PROMPT_VERSION = "v5"
 # 判别模型（4B 量级）在中文长字符串里漏转义引号的比例不低，重试 3 次可覆盖绝大多数抖动

@@ -130,6 +130,7 @@ export function ContractLifecyclePanel({ recordId }: { recordId: string }) {
   const user = useAuthStore((state) => state.user);
   const canWrite = hasPermission(user?.permissions, "project:write");
   const canApprove = hasPermission(user?.permissions, "project:approve");
+  const canExport = hasPermission(user?.permissions, "project:export");
   const queryClient = useQueryClient();
 
   const detail = useQuery({
@@ -314,9 +315,11 @@ export function ContractLifecyclePanel({ recordId }: { recordId: string }) {
             </Button>
           </>
         ) : null}
-        <Button variant="ghost" disabled={exportLedger.isPending} onClick={() => exportLedger.mutate()}>
-          <FileSpreadsheet size={14} /> 导出台账（xlsx）
-        </Button>
+        {canExport ? (
+          <Button variant="ghost" disabled={exportLedger.isPending} onClick={() => exportLedger.mutate()}>
+            <FileSpreadsheet size={14} /> 导出台账（xlsx）
+          </Button>
+        ) : null}
       </div>
 
       {action.error ? (

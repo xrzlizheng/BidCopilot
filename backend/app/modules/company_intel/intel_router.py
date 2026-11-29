@@ -23,7 +23,7 @@ router = APIRouter(prefix="/api/v1/company-intel", tags=["company-intel"])
 
 class DueDiligenceRequest(BaseModel):
     ent_name: str = Field(min_length=1, max_length=200)
-    sections: str | None = None
+    sections: str | None = Field(default=None, max_length=400)
     include_judicial: bool = True
     digest_only: bool = True
 
@@ -39,12 +39,12 @@ class CompareRequest(BaseModel):
 class WatchlistCreate(BaseModel):
     ent_name: str = Field(min_length=1, max_length=300)
     label: str | None = Field(default=None, max_length=300)
-    sections: str | None = None
+    sections: str | None = Field(default=None, max_length=400)
 
 
 class WatchlistUpdate(BaseModel):
     label: str | None = Field(default=None, max_length=300)
-    sections: str | None = None
+    sections: str | None = Field(default=None, max_length=400)
     active: bool | None = None
 
 
@@ -279,7 +279,7 @@ async def company_compare(
 @router.post("/watchlist", status_code=201)
 async def create_watchlist_item(
     body: WatchlistCreate,
-    user: CurrentUser = Depends(require_permission("asset:read")),
+    user: CurrentUser = Depends(require_permission("asset:write")),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     item = await watchlist_service.create_item(
@@ -305,7 +305,7 @@ async def list_watchlist_items(
 async def update_watchlist_item(
     item_id: UUID,
     body: WatchlistUpdate,
-    user: CurrentUser = Depends(require_permission("asset:read")),
+    user: CurrentUser = Depends(require_permission("asset:write")),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     item = await watchlist_service.update_item(
@@ -322,7 +322,7 @@ async def update_watchlist_item(
 @router.delete("/watchlist/{item_id}", status_code=204)
 async def delete_watchlist_item(
     item_id: UUID,
-    user: CurrentUser = Depends(require_permission("asset:read")),
+    user: CurrentUser = Depends(require_permission("asset:write")),
     session: AsyncSession = Depends(get_session),
 ) -> None:
     await watchlist_service.delete_item(session, user, item_id)
@@ -331,7 +331,7 @@ async def delete_watchlist_item(
 @router.post("/watchlist/{item_id}/run")
 async def run_watchlist_item(
     item_id: UUID,
-    user: CurrentUser = Depends(require_permission("asset:read")),
+    user: CurrentUser = Depends(require_permission("asset:write")),
     session: AsyncSession = Depends(get_session),
     adapter: EnterpriseIntelAdapter = Depends(get_enterprise_intel_adapter),
 ) -> dict[str, Any]:

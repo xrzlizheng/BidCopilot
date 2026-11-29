@@ -9,6 +9,7 @@ import { CompanyScalePanel } from "@/components/company-scale-panel";
 import { EnterpriseIntelPanel } from "@/components/enterprise-intel-panel";
 import { IntelWatchlistPanel } from "@/components/intel-watchlist-panel";
 import { apiFetch } from "@/lib/api";
+import { safeHttpUrl } from "@/lib/safe-html";
 import type {
   AssetItem,
   Company,
@@ -582,16 +583,18 @@ export default function AssetsPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {bids.data.items.map((bid) => (
+                      {bids.data.items.map((bid) => {
+                        const safeBidUrl = safeHttpUrl(bid.source_url);
+                        return (
                         <tr key={bid.id}>
                           <td className="py-2 pr-3 text-slate-500">
                             {bid.publish_at ? bid.publish_at.slice(0, 10) : "—"}
                           </td>
                           <td className="max-w-[18rem] py-2 pr-3">
-                            {bid.source_url ? (
+                            {safeBidUrl ? (
                               <a
                                 className="text-blue-600 hover:underline"
-                                href={bid.source_url}
+                                href={safeBidUrl}
                                 target="_blank"
                                 rel="noreferrer"
                               >
@@ -610,7 +613,8 @@ export default function AssetsPage() {
                             {formatAmount(bid.win_bid_amount ?? bid.budget_amount)}
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

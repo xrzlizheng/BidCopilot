@@ -517,7 +517,7 @@ async def post_contract_change_reject(
 @router.get("/{record_id}/export")
 async def export_contract_ledger(
     record_id: UUID,
-    user: CurrentUser = Depends(require_permission("project:read")),
+    user: CurrentUser = Depends(require_permission("project:export")),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     payload = await ledger_payload(session, user.tenant_id, record_id)

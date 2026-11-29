@@ -56,7 +56,7 @@ def _parse_labor_rate(raw: Any, name: str) -> Decimal:
     if rate <= 0:
         raise ValueError(f"岗位 {name} 的日单价必须大于 0")
     tup = rate.as_tuple()
-    if tup.exponent < -2:
+    if not isinstance(tup.exponent, int) or tup.exponent < -2:
         raise ValueError(f"岗位 {name} 的日单价最多两位小数")
     # 与 pydantic max_digits=18 / decimal_places=2 同量级：整数部分最多 16 位。
     if len(tup.digits) > 18 or rate.adjusted() > 15:

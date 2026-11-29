@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import importlib
+
 CAPABILITY_DOMAINS = frozenset(
     {
         "tenant",
@@ -82,14 +84,15 @@ def validate_permissions(values: list[str] | tuple[str, ...]) -> None:
 
 
 # 企业版扩展点：overlay 提供 caps_extra.py 时注入额外能力域与能力词。
-try:  # noqa: SIM105
-    from app.modules.access.caps_extra import (
-        EXTRA_BASE_CAPABILITIES as _EXTRA_CAPS,
-        EXTRA_CAPABILITY_DOMAINS as _EXTRA_DOMAINS,
-    )
+_EXTRA_DOMAINS: frozenset[str] = frozenset()
+_EXTRA_CAPS: frozenset[str] = frozenset()
+try:
+    _caps_extra = importlib.import_module("app.modules.access.caps_extra")
 except ImportError:
-    _EXTRA_DOMAINS: frozenset[str] = frozenset()
-    _EXTRA_CAPS: frozenset[str] = frozenset()
+    pass
+else:
+    _EXTRA_DOMAINS = _caps_extra.EXTRA_CAPABILITY_DOMAINS
+    _EXTRA_CAPS = _caps_extra.EXTRA_BASE_CAPABILITIES
 
 CAPABILITY_DOMAINS = CAPABILITY_DOMAINS | _EXTRA_DOMAINS
 BASE_CAPABILITIES = BASE_CAPABILITIES | _EXTRA_CAPS

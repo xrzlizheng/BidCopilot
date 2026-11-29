@@ -4,7 +4,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import delete, exists, func, select
+from sqlalchemy import delete, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -153,8 +153,10 @@ async def list_opportunities(
     watched_names = {row.buyer_name for row in watch_rows}
     if buyer_watch is True:
         statement = statement.where(Opportunity.buyer.in_(watched_names))
-    elif buyer_watch is False:
-        statement = statement.where(Opportunity.buyer.not_in(watched_names))
+    elif buyer_watch is False and watched_names:
+        statement = statement.where(
+            or_(Opportunity.buyer.is_(None), Opportunity.buyer.not_in(watched_names))
+        )
 
     total = (await session.execute(select(func.count()).select_from(statement.subquery()))).scalar_one()
     preferences: list[MatchPreference] | None = None
@@ -557,6 +559,8 @@ async def get_opportunity(
                             created_by=user.id,
                         )
                     except Exception:
+                        await session.rollback()
+                        await session.refresh(opportunity)
                         logger.warning(
                             "opportunity detail bookkeeping failed", exc_info=True
                         )

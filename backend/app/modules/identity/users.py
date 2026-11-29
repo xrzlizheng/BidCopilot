@@ -3,6 +3,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.errors import ValidationAppError
 from app.db.session import get_session
 from app.modules.audit.service import AuditService
 from app.modules.identity.deps import require_permission
@@ -91,7 +92,10 @@ async def patch_role(
     user: CurrentUser = Depends(require_permission("role:manage")),
     session: AsyncSession = Depends(get_session),
 ) -> RoleOption:
-    updated = await update_role(session, user, role_id, body)
+    try:
+        updated = await update_role(session, user, role_id, body)
+    except ValueError as exc:
+        raise ValidationAppError(str(exc)) from exc
     await _audit(
         session,
         user,

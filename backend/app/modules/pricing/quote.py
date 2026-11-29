@@ -32,7 +32,7 @@ def _group_text(group: int) -> str:
     digits = ((group // 1000) % 10, (group // 100) % 10, (group // 10) % 10, group % 10)
     parts: list[str] = []
     zero_pending = False
-    for digit, unit in zip(digits, _GROUP_UNITS):
+    for digit, unit in zip(digits, _GROUP_UNITS, strict=True):
         if digit == 0:
             zero_pending = bool(parts)
         else:
@@ -290,7 +290,7 @@ def build_quote_document(row: PriceQuote, project_code: str | None) -> Any:
             str(item.get("unit_price") or ""),
             str(item.get("amount") or ""),
         )
-        for cell, value in zip(cells, values):
+        for cell, value in zip(cells, values, strict=True):
             _fill_cell(cell, value)
     total_cells = table.add_row().cells
     _fill_cell(total_cells[0], "合计", bold=True)

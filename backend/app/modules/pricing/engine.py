@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any
+from typing import Any, overload
 
 from app.modules.pricing.cost_model import (
     MONEY_QUANT,
@@ -41,10 +41,34 @@ SENSITIVITY_CHANGES = (
 )
 
 
+@overload
+def money_text(value: Decimal) -> str: ...
+
+
+@overload
+def money_text(value: None) -> None: ...
+
+
+@overload
+def money_text(value: Decimal | None) -> str | None: ...
+
+
 def money_text(value: Decimal | None) -> str | None:
     if value is None:
         return None
     return format(value.quantize(MONEY_QUANT), "f")
+
+
+@overload
+def rate_text(value: Decimal) -> str: ...
+
+
+@overload
+def rate_text(value: None) -> None: ...
+
+
+@overload
+def rate_text(value: Decimal | None) -> str | None: ...
 
 
 def rate_text(value: Decimal | None) -> str | None:

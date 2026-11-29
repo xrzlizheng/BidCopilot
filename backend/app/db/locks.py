@@ -1,3 +1,4 @@
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -38,7 +39,13 @@ async def advisory_lock(key: str) -> AsyncIterator[bool]:
                     {"key": key},
                 )
             except Exception:
-                # 解锁失败时立即关闭连接：服务端 session 结束会释放 advisory lock，
-                # 绝不能把带锁连接归还连接池（否则该 job 会永久静默停摆）。
-                logger.warning("advisory unlock failed; closing connection", exc_info=True)
-                await connection.close()
+                # 解锁失败时立即使底层连接失效（从连接池丢弃并断开）：服务端 session 结束会释放 advisory lock，
+                # 不能只调用 close() 把带锁连接归还连接池（否则该 job 会永久静默停摆）。
+                logger.warning("advisory unlock failed; invalidating connection", exc_info=True)
+                with contextlib.suppress(Exception):
+                    await connection.invalidate()
+            except BaseException:
+                logger.warning("advisory unlock interrupted; invalidating connection", exc_info=True)
+                with contextlib.suppress(Exception):
+                    await connection.invalidate()
+                raise

@@ -20,7 +20,6 @@ from app.db.session import SessionLocal
 from app.main import app
 from app.modules.audit.models import AuditEvent
 from app.modules.costs.ai_usage_router import router as ai_usage_router
-from app.modules.costs.metering import record_ai_usage
 from app.modules.costs.metering_models import AiUsageLedger
 from app.modules.generation.deps import get_judge_client, get_llm_client
 from app.modules.generation.llm_client import LLMTransportError

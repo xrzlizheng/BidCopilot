@@ -1,3 +1,4 @@
+import importlib
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -68,11 +69,11 @@ app.include_router(org_router)
 app.include_router(knowledge_router)
 # 企业版扩展点：overlay 提供 platform 模块时挂载其路由（社区版不存在）。
 try:
-    from app.modules.platform.router import router as platform_router
-
-    app.include_router(platform_router)
+    _platform_module = importlib.import_module("app.modules.platform.router")
 except ImportError:
     pass
+else:
+    app.include_router(_platform_module.router)
 app.include_router(audit_router)
 app.include_router(opportunities_router)
 app.include_router(opportunity_subscriptions_router)

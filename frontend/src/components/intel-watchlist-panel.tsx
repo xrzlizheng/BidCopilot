@@ -7,6 +7,7 @@ import { BellPlus, Play, Trash2 } from "lucide-react";
 import { Badge, Button, Card, EmptyState, Loading } from "@/components/ui";
 import { useConfirm } from "@/components/confirm-dialog";
 import { apiFetch } from "@/lib/api";
+import { hasPermission, useAuthStore } from "@/lib/auth-store";
 
 type WatchItem = {
   id: string;
@@ -22,6 +23,8 @@ type WatchItem = {
 };
 
 export function IntelWatchlistPanel({ companyName }: { companyName?: string | null }) {
+  const user = useAuthStore((state) => state.user);
+  const canWrite = hasPermission(user?.permissions, "asset:write");
   const queryClient = useQueryClient();
   const confirm = useConfirm();
   const [message, setMessage] = useState<string | null>(null);
@@ -91,14 +94,16 @@ export function IntelWatchlistPanel({ companyName }: { companyName?: string | nu
             定时检查被执行、失信、行政处罚、经营异常；只有风险变化才发站内通知，每次检查按尽调节数计费。
           </p>
         </div>
-        <Button
-          variant="secondary"
-          disabled={!companyName || watched || add.isPending}
-          onClick={() => add.mutate()}
-        >
-          <BellPlus size={14} />
-          {watched ? "已在监控" : add.isPending ? "加入中…" : "监控当前主体"}
-        </Button>
+        {canWrite ? (
+          <Button
+            variant="secondary"
+            disabled={!companyName || watched || add.isPending}
+            onClick={() => add.mutate()}
+          >
+            <BellPlus size={14} />
+            {watched ? "已在监控" : add.isPending ? "加入中…" : "监控当前主体"}
+          </Button>
+        ) : null}
       </div>
 
       {message ? <p className="mt-3 text-xs text-slate-600">{message}</p> : null}
@@ -132,34 +137,38 @@ export function IntelWatchlistPanel({ companyName }: { companyName?: string | nu
                 <Badge tone={item.active ? "green" : "slate"}>
                   {item.active ? "启用" : "停用"}
                 </Badge>
-                <Button
-                  variant="secondary"
-                  disabled={run.isPending}
-                  onClick={() => run.mutate(item.id)}
-                >
-                  <Play size={13} /> 立即检查
-                </Button>
-                <Button variant="secondary" onClick={() => toggle.mutate(item)}>
-                  {item.active ? "停用" : "启用"}
-                </Button>
-                <button
-                  type="button"
-                  aria-label={`移除 ${item.ent_name}`}
-                  className="text-slate-400 hover:text-rose-600"
-                  onClick={async () => {
-                    const ok = await confirm({
-                      title: `不再监控「${item.ent_name}」？`,
-                      description:
-                        "移除后该主体不再参与周期性风险检查（被执行/失信/处罚/经营异常），已有检查记录保留。",
-                      confirmText: "停止监控",
-                      tone: "danger",
-                    });
-                    if (!ok) return;
-                    remove.mutate(item.id);
-                  }}
-                >
-                  <Trash2 size={14} />
-                </button>
+                {canWrite ? (
+                  <>
+                    <Button
+                      variant="secondary"
+                      disabled={run.isPending}
+                      onClick={() => run.mutate(item.id)}
+                    >
+                      <Play size={13} /> 立即检查
+                    </Button>
+                    <Button variant="secondary" onClick={() => toggle.mutate(item)}>
+                      {item.active ? "停用" : "启用"}
+                    </Button>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${item.ent_name}`}
+                      className="text-slate-400 hover:text-rose-600"
+                      onClick={async () => {
+                        const ok = await confirm({
+                          title: `不再监控「${item.ent_name}」？`,
+                          description:
+                            "移除后该主体不再参与周期性风险检查（被执行/失信/处罚/经营异常），已有检查记录保留。",
+                          confirmText: "停止监控",
+                          tone: "danger",
+                        });
+                        if (!ok) return;
+                        remove.mutate(item.id);
+                      }}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </>
+                ) : null}
               </div>
             </li>
           );

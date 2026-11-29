@@ -1,6 +1,7 @@
 from uuid import UUID, uuid4
 
 from sqlalchemy import delete, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
@@ -171,7 +172,12 @@ async def list_roles(session: AsyncSession, tenant_id: UUID) -> list[RoleOption]
 
 
 def _validate_role_permissions(actor: CurrentUser, permissions: list[str]) -> None:
-    validate_permissions(permissions)
+    if not permissions:
+        raise ValidationAppError("权限列表不能为空")
+    try:
+        validate_permissions(permissions)
+    except ValueError as exc:
+        raise ValidationAppError(str(exc)) from exc
     for permission in permissions:
         if permission == "*" or permission.startswith("platform:"):
             raise ValidationAppError("自定义角色不能包含平台权限")
@@ -182,6 +188,9 @@ def _validate_role_permissions(actor: CurrentUser, permissions: list[str]) -> No
 async def create_role(
     session: AsyncSession, actor: CurrentUser, body: RoleCreate
 ) -> RoleOption:
+    name = body.name.strip()
+    if not name:
+        raise ValidationAppError("角色名称不能为空")
     _validate_role_permissions(actor, body.permissions)
     scope_types = list(dict.fromkeys(body.scope_types or ["tenant"]))
     if not scope_types or any(scope not in {"tenant", "org_unit"} for scope in scope_types):
@@ -189,7 +198,7 @@ async def create_role(
     role = Role(
         tenant_id=actor.tenant_id,
         code=f"custom.{uuid4().hex[:10]}",
-        name=body.name.strip(),
+        name=name,
         permissions=list(dict.fromkeys(body.permissions)),
         is_system=False,
         scope_types=scope_types,
@@ -228,7 +237,10 @@ async def update_role(
         _validate_role_permissions(actor, body.permissions)
         role.permissions = list(dict.fromkeys(body.permissions))
     if body.name is not None:
-        role.name = body.name.strip()
+        name = body.name.strip()
+        if not name:
+            raise ValidationAppError("角色名称不能为空")
+        role.name = name
     if body.scope_types is not None:
         # 显式标注 list[str]：dict.fromkeys 会保留 Literal 元素类型，
         # 而 SQLAlchemy 列属性按 list[str] 接收，Literal 列表因不变性不兼容。
@@ -389,6 +401,9 @@ async def create_user(
 ) -> TenantUserResponse:
     from app.modules.quota.policy import enforce_seat_limit
 
+    display_name = body.display_name.strip()
+    if not display_name:
+        raise ValidationAppError("姓名不能为空")
     tenant_id = actor.tenant_id
     await enforce_seat_limit(session, tenant_id)
     roles = await _assignable_roles(session, tenant_id, create_missing=True)
@@ -404,11 +419,15 @@ async def create_user(
         tenant_id=tenant_id,
         email=email,
         password_hash=hash_password(body.password),
-        display_name=body.display_name.strip(),
+        display_name=display_name,
         status="active",
     )
     session.add(user)
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise ConflictError("邮箱已被使用") from exc
     for code in role_codes:
         session.add(
             UserRole(
@@ -419,7 +438,11 @@ async def create_user(
                 scope_id=tenant_id,
             )
         )
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise ConflictError("邮箱已被使用") from exc
     await session.refresh(user)
     return TenantUserResponse(
         id=user.id,
@@ -470,7 +493,10 @@ async def update_user(
         raise ValidationAppError("不能停用最后一个在职的租户管理员")
 
     if body.display_name is not None:
-        user.display_name = body.display_name.strip()
+        display_name = body.display_name.strip()
+        if not display_name:
+            raise ValidationAppError("姓名不能为空")
+        user.display_name = display_name
     security_changed = body.password is not None
     if body.status is not None and body.status != user.status:
         user.status = body.status

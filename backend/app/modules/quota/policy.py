@@ -5,8 +5,9 @@
 调用方只依赖本模块的函数签名，不感知版本差异。
 """
 
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 

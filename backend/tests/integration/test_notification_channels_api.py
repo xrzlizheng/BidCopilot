@@ -1,3 +1,5 @@
+import socket
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -68,7 +70,15 @@ async def _cleanup(tenant_id: UUID) -> None:
 
 
 @pytest.mark.integration
-async def test_notification_channel_crud() -> None:
+async def test_notification_channel_crud(monkeypatch: pytest.MonkeyPatch) -> None:
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host == "qyapi.weixin.qq.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 0))]
+        return orig_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _getaddrinfo)
     tenant_id, email = await _seed_admin("notify-channels")
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

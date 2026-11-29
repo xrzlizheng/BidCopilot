@@ -78,6 +78,13 @@ async def test_department_assets_are_scoped_and_manager_writable() -> None:
             )
             assert member_patch.status_code == 403
 
+            member_create = await client.post(
+                "/api/v1/assets/qualifications",
+                json={"company_id": company_id, "org_unit_id": org_id, "name": "成员越权新建"},
+                headers=member,
+            )
+            assert member_create.status_code == 403
+
             outsider_patch = await client.patch(
                 f"/api/v1/assets/qualifications/{asset_id}",
                 json={"name": "外部越权修改"},

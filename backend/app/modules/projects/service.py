@@ -31,7 +31,6 @@ from app.modules.gateway.snapshots import build_snapshot_store
 from app.modules.identity.schemas import CurrentUser
 from app.modules.notifications import webhooks
 from app.modules.opportunities.repository import OpportunityRepository
-from app.modules.quota.policy import enforce_project_limit
 from app.modules.projects.matching import match_scoring_item, qualification_matches
 from app.modules.projects.models import (
     BidProject,
@@ -52,6 +51,7 @@ from app.modules.projects.schemas import (
     ProjectUpdate,
     QualificationItemResponse,
 )
+from app.modules.quota.policy import enforce_project_limit
 from app.modules.tender.fallback import apply_fallback
 from app.modules.tender.ocr import (
     IMAGE_SUFFIXES,

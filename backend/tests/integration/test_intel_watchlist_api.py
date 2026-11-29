@@ -1,4 +1,6 @@
+import socket
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -171,6 +173,14 @@ async def test_watchlist_risk_notification_dispatches_to_channels(
         sent.append((target, title, body))
 
     monkeypatch.setattr(channels, "_send_wechat", fake_send)
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if host == "qyapi.weixin.qq.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 0))]
+        return orig_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _getaddrinfo)
     fake = FakeWatchlistAdapter()
     app.dependency_overrides[get_enterprise_intel_adapter] = lambda: fake
     try:
@@ -221,4 +231,60 @@ async def test_watchlist_risk_notification_dispatches_to_channels(
     finally:
         app.dependency_overrides.pop(get_enterprise_intel_adapter, None)
         monkeypatch.undo()
+        await _cleanup(tenant_id)
+
+
+@pytest.mark.integration
+async def test_watchlist_mutations_require_asset_write() -> None:
+    from tests.support import login as support_login
+    from tests.support import seed_tenant_user
+
+    tenant_id, _, admin_email = await seed_tenant_user("intel-wl-perm-admin")
+    _, _, engineer_email = await seed_tenant_user(
+        "intel-wl-perm-engineer", "bid_engineer", tenant_id
+    )
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            admin = await support_login(client, admin_email)
+            engineer = await support_login(client, engineer_email)
+
+            created = await client.post(
+                "/api/v1/company-intel/watchlist",
+                json={"ent_name": "权限测试企业"},
+                headers=admin,
+            )
+            assert created.status_code == 201, created.text
+            item_id = created.json()["id"]
+
+            listed = await client.get("/api/v1/company-intel/watchlist", headers=engineer)
+            assert listed.status_code == 200
+            assert len(listed.json()) == 1
+
+            assert (
+                await client.post(
+                    "/api/v1/company-intel/watchlist",
+                    json={"ent_name": "越权新建企业"},
+                    headers=engineer,
+                )
+            ).status_code == 403
+            assert (
+                await client.patch(
+                    f"/api/v1/company-intel/watchlist/{item_id}",
+                    json={"active": False},
+                    headers=engineer,
+                )
+            ).status_code == 403
+            assert (
+                await client.post(
+                    f"/api/v1/company-intel/watchlist/{item_id}/run",
+                    headers=engineer,
+                )
+            ).status_code == 403
+            assert (
+                await client.delete(
+                    f"/api/v1/company-intel/watchlist/{item_id}",
+                    headers=engineer,
+                )
+            ).status_code == 403
+    finally:
         await _cleanup(tenant_id)

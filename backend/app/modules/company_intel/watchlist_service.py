@@ -4,10 +4,12 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.core.errors import ConflictError, NotFoundError, ValidationAppError
+from app.core.errors import ConflictError, ValidationAppError
+from app.db.repository import TenantRepository
 from app.db.session import SessionLocal
 from app.modules.company_intel.watchlist_models import DEFAULT_WATCH_SECTIONS, IntelWatchlist
 from app.modules.costs.quota import QuotaReservation, release_paid_call, reserve_paid_call
@@ -20,6 +22,10 @@ from app.modules.notifications.service import NotificationService
 logger = logging.getLogger(__name__)
 
 TOOL = "enterprise_due_diligence_snapshot"
+
+
+class _WatchlistRepo(TenantRepository[IntelWatchlist]):
+    model = IntelWatchlist
 
 
 def _digest(payload: dict[str, Any]) -> dict[str, Any]:
@@ -66,12 +72,11 @@ async def list_items(
     session: AsyncSession,
     user: CurrentUser,
 ) -> list[IntelWatchlist]:
+    repo = _WatchlistRepo(session, user.tenant_id)
     rows = list(
         (
             await session.execute(
-                select(IntelWatchlist)
-                .where(IntelWatchlist.tenant_id == user.tenant_id)
-                .order_by(IntelWatchlist.created_at.desc())
+                repo.scoped(select(IntelWatchlist)).order_by(IntelWatchlist.created_at.desc())
             )
         )
         .scalars()
@@ -85,17 +90,27 @@ async def get_item(
     user: CurrentUser,
     item_id: UUID,
 ) -> IntelWatchlist:
-    item = (
-        await session.execute(
-            select(IntelWatchlist).where(
-                IntelWatchlist.tenant_id == user.tenant_id,
-                IntelWatchlist.id == item_id,
+    return await _WatchlistRepo(session, user.tenant_id).get_or_404(item_id)
+
+
+async def _enforce_active_limit(session: AsyncSession, tenant_id: UUID) -> None:
+    settings = get_settings()
+    if not settings.INTEL_WATCHLIST_MAX_ITEMS:
+        return
+    repo = _WatchlistRepo(session, tenant_id)
+    count = int(
+        (
+            await session.execute(
+                repo.scoped(select(func.count()).select_from(IntelWatchlist)).where(
+                    IntelWatchlist.active.is_(True),
+                )
             )
+        ).scalar_one()
+    )
+    if count >= settings.INTEL_WATCHLIST_MAX_ITEMS:
+        raise ValidationAppError(
+            f"监控对象上限 {settings.INTEL_WATCHLIST_MAX_ITEMS} 个，请先停用旧对象"
         )
-    ).scalar_one_or_none()
-    if item is None:
-        raise NotFoundError()
-    return item
 
 
 async def create_item(
@@ -106,28 +121,15 @@ async def create_item(
     label: str | None,
     sections: str | None,
 ) -> IntelWatchlist:
-    settings = get_settings()
-    count = int(
-        (
-            await session.execute(
-                select(func.count())
-                .select_from(IntelWatchlist)
-                .where(
-                    IntelWatchlist.tenant_id == user.tenant_id,
-                    IntelWatchlist.active.is_(True),
-                )
-            )
-        ).scalar_one()
-    )
-    if settings.INTEL_WATCHLIST_MAX_ITEMS and count >= settings.INTEL_WATCHLIST_MAX_ITEMS:
-        raise ValidationAppError(
-            f"监控对象上限 {settings.INTEL_WATCHLIST_MAX_ITEMS} 个，请先停用旧对象"
-        )
+    cleaned_name = ent_name.strip()
+    if not cleaned_name:
+        raise ValidationAppError("监控主体名称不能为空")
+    await _enforce_active_limit(session, user.tenant_id)
+    repo = _WatchlistRepo(session, user.tenant_id)
     existing = (
         await session.execute(
-            select(IntelWatchlist).where(
-                IntelWatchlist.tenant_id == user.tenant_id,
-                IntelWatchlist.ent_name == ent_name.strip(),
+            repo.scoped(select(IntelWatchlist)).where(
+                IntelWatchlist.ent_name == cleaned_name,
             )
         )
     ).scalar_one_or_none()
@@ -135,13 +137,17 @@ async def create_item(
         raise ConflictError("该主体已在监控列表中")
     item = IntelWatchlist(
         tenant_id=user.tenant_id,
-        ent_name=ent_name.strip(),
+        ent_name=cleaned_name,
         label=label,
-        sections=(sections or DEFAULT_WATCH_SECTIONS).strip(),
+        sections=(sections or DEFAULT_WATCH_SECTIONS).strip() or DEFAULT_WATCH_SECTIONS,
         created_by=user.id,
     )
     session.add(item)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise ConflictError("该主体已在监控列表中") from exc
     await session.refresh(item)
     return item
 
@@ -156,6 +162,8 @@ async def update_item(
     active: bool | None,
 ) -> IntelWatchlist:
     item = await get_item(session, user, item_id)
+    if active is True and not item.active:
+        await _enforce_active_limit(session, user.tenant_id)
     if label is not None:
         item.label = label
     if sections is not None:
@@ -230,15 +238,19 @@ async def run_item(
         item.last_error = None
         await session.commit()
         if changes and item.created_by is not None:
-            await NotificationService(session).notify(
-                tenant_id=item.tenant_id,
-                user_id=item.created_by,
-                notification_type="intel_watchlist",
-                title=f"监控主体风险变化：{item.label or item.ent_name}",
-                body=changes,
-                resource_type="intel_watchlist",
-                resource_id=str(item.id),
-            )
+            try:
+                await NotificationService(session).notify(
+                    tenant_id=item.tenant_id,
+                    user_id=item.created_by,
+                    notification_type="intel_watchlist",
+                    title=f"监控主体风险变化：{item.label or item.ent_name}",
+                    body=changes,
+                    resource_type="intel_watchlist",
+                    resource_id=str(item.id),
+                )
+            except Exception:
+                await session.rollback()
+                logger.exception("intel watchlist notification dispatch failed item=%s", item.id)
     else:
         item.last_error = result.error.message if result.error else "查询失败"
         await session.commit()
@@ -256,10 +268,10 @@ async def run_due_watchlist() -> int:
     adapter = get_enterprise_intel_adapter()
     executed = 0
     async with SessionLocal() as session:
-        items = list(
+        item_ids = list(
             (
                 await session.execute(
-                    select(IntelWatchlist)
+                    select(IntelWatchlist.id)
                     .where(IntelWatchlist.active.is_(True))
                     .order_by(IntelWatchlist.last_checked_at.asc().nullsfirst())
                     .limit(settings.INTEL_WATCHLIST_BATCH_SIZE)
@@ -268,14 +280,24 @@ async def run_due_watchlist() -> int:
             .scalars()
             .all()
         )
-        for item in items:
+        for item_id in item_ids:
             try:
+                item = await session.get(IntelWatchlist, item_id)
+                if item is None or not item.active:
+                    continue
                 await run_item(session, item, adapter)
                 executed += 1
             except Exception:
-                logger.exception("intel watchlist check failed item=%s", item.id)
-                item.last_status = "failed"
-                item.last_error = "check failed"
-                item.last_checked_at = datetime.now(UTC)
-                await session.commit()
+                logger.exception("intel watchlist check failed item=%s", item_id)
+                await session.rollback()
+                try:
+                    failed_item = await session.get(IntelWatchlist, item_id)
+                    if failed_item is not None:
+                        failed_item.last_status = "failed"
+                        failed_item.last_error = "check failed"
+                        failed_item.last_checked_at = datetime.now(UTC)
+                        await session.commit()
+                except Exception:
+                    logger.exception("intel watchlist failure status persist failed item=%s", item_id)
+                    await session.rollback()
     return executed

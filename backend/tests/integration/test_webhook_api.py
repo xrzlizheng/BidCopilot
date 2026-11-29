@@ -508,7 +508,7 @@ async def test_webhook_outbox_retries_after_failure() -> None:
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             headers = await _login(client, email)
-            created = await _create_webhook(client, headers, url=HOOK_URL, events=["*"])
+            await _create_webhook(client, headers, url=HOOK_URL, events=["*"])
 
             with respx.mock(assert_all_called=False) as mock:
                 mock.post(HOOK_URL).mock(return_value=Response(500))

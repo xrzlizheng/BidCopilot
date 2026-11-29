@@ -1,3 +1,4 @@
+import importlib
 from typing import TypedDict
 
 
@@ -93,9 +94,12 @@ SYSTEM_ROLES: dict[str, RoleSpec] = {
 
 
 # 企业版扩展点：overlay 提供 roles_extra.py 时注入额外系统角色（如平台管理员）。
-try:  # noqa: SIM105
-    from app.modules.identity.roles_extra import EXTRA_ROLES as _EXTRA_ROLES
+_EXTRA_ROLES: dict[str, RoleSpec] = {}
+try:
+    _roles_extra = importlib.import_module("app.modules.identity.roles_extra")
 except ImportError:
-    _EXTRA_ROLES: dict[str, RoleSpec] = {}
+    pass
+else:
+    _EXTRA_ROLES = _roles_extra.EXTRA_ROLES
 
 SYSTEM_ROLES.update(_EXTRA_ROLES)

@@ -107,6 +107,7 @@ router = APIRouter(
 )
 
 ALLOWED_SUFFIXES = {".docx", ".pdf", ".txt", ".md"} | IMAGE_SUFFIXES
+SUPPLEMENT_ALLOWED_SUFFIXES = {".docx", ".pdf", ".txt", ".md"}
 
 
 async def _read_upload(file: UploadFile) -> bytes:
@@ -994,19 +995,19 @@ async def post_contract_supplement(
     session: AsyncSession = Depends(get_session),
 ) -> ContractReviewDetailResponse:
     """补充协议上传：以原审查条款为基线 diff，变更点落 findings。"""
-    filename = file.filename or "supplement.txt"
-    content = await _read_upload(file)
     base_review = await get_review(session, tenant_id=user.tenant_id, review_id=review_id)
     if base_review is None or base_review.project_id != project_id:
         raise NotFoundError()
+    filename = file.filename or "supplement.txt"
+    suffix = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
+    if suffix not in SUPPLEMENT_ALLOWED_SUFFIXES:
+        raise ValidationAppError("仅支持 .docx / .pdf / .txt / .md 合同文件")
+    content = await _read_upload(file)
     base_clauses = await get_clauses(session, review_id)
     base_data = [
         {"seq": c.seq, "title": c.title, "text": c.text, "category": c.category, "page": c.page}
         for c in base_clauses
     ]
-    suffix = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
-    if suffix not in ALLOWED_SUFFIXES:
-        raise ValidationAppError("仅支持 .docx / .pdf / .txt / .md 合同文件")
     from app.modules.tender.parser import parse_document
 
     try:

@@ -10,6 +10,7 @@ import { EnterpriseIntelPanel } from "@/components/enterprise-intel-panel";
 import { OpportunityMatchPanel } from "@/components/opportunity-match-panel";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
 import { apiFetch } from "@/lib/api";
+import { SafeHtml, safeHttpUrl } from "@/lib/safe-html";
 import type { OpportunityDetail, Project } from "@/lib/types";
 
 const INFO_TYPES: Record<string, string> = {
@@ -68,6 +69,7 @@ export default function OpportunityDetailPage({ params }: { params: { id: string
     !/[\s<>]/.test(contentRaw) &&
     /\/(files)\/|\.(pdf|docx?|xlsx?|zip|ofd)$/i.test(contentRaw);
   const hasRenderableContent = contentRaw.length > 0 && !looksLikeStorageRef;
+  const safeSourceUrl = safeHttpUrl(item.source_url);
 
   return (
     <>
@@ -123,9 +125,9 @@ export default function OpportunityDetailPage({ params }: { params: { id: string
             ))}
           </div>
           {hasRenderableContent ? (
-            <article
+            <SafeHtml
               className="text-sm leading-7 text-slate-700 [&_h1]:mb-3 [&_h1]:text-xl [&_h2]:mb-2 [&_h2]:text-lg [&_p]:mb-3 [&_table]:w-full [&_td]:border [&_td]:border-slate-200 [&_td]:p-2 [&_th]:border [&_th]:border-slate-200 [&_th]:p-2"
-              dangerouslySetInnerHTML={{ __html: item.content_html as string }}
+              html={item.content_html as string}
             />
           ) : item.detail_status === "attachment" ? (
             <div className="rounded-xl border border-slate-200 bg-slate-50/60 px-4 py-6 text-center">
@@ -134,10 +136,10 @@ export default function OpportunityDetailPage({ params }: { params: { id: string
                 上游返回的是 PDF / Word 附件，系统未解析附件正文，因此这里不展示以免把存储路径当正文。
                 请打开原文查看完整内容。
               </p>
-              {item.source_url ? (
+              {safeSourceUrl ? (
                 <a
                   className="mt-3 inline-flex items-center gap-1 rounded-xl bg-white px-3 py-2 text-xs font-medium text-blue-600 ring-1 ring-slate-200 hover:bg-blue-50"
-                  href={item.source_url}
+                  href={safeSourceUrl}
                   target="_blank"
                   rel="noreferrer"
                 >
@@ -186,8 +188,8 @@ export default function OpportunityDetailPage({ params }: { params: { id: string
             <div>
               <dt className="text-slate-500">原文</dt>
               <dd>
-                {item.source_url ? (
-                  <a className="text-blue-600 hover:underline" href={item.source_url} target="_blank" rel="noreferrer">
+                {safeSourceUrl ? (
+                  <a className="text-blue-600 hover:underline" href={safeSourceUrl} target="_blank" rel="noreferrer">
                     打开来源
                   </a>
                 ) : (
@@ -212,22 +214,25 @@ export default function OpportunityDetailPage({ params }: { params: { id: string
               </tr>
             </thead>
             <tbody>
-              {item.awards.map((award, index) => (
-                <tr key={`${award.winner}-${index}`} className="border-t border-slate-100">
-                  <td className="py-2">{award.winner}</td>
-                  <td className="py-2">{formatMoney(award.win_amount)}</td>
-                  <td className="py-2">{formatDate(award.award_at)}</td>
-                  <td className="py-2">
-                    {award.source_url ? (
-                      <a className="text-blue-600 hover:underline" href={award.source_url} target="_blank" rel="noreferrer">
-                        原文
-                      </a>
-                    ) : (
-                      "—"
-                    )}
-                  </td>
-                </tr>
-              ))}
+              {item.awards.map((award, index) => {
+                const safeAwardUrl = safeHttpUrl(award.source_url);
+                return (
+                  <tr key={`${award.winner}-${index}`} className="border-t border-slate-100">
+                    <td className="py-2">{award.winner}</td>
+                    <td className="py-2">{formatMoney(award.win_amount)}</td>
+                    <td className="py-2">{formatDate(award.award_at)}</td>
+                    <td className="py-2">
+                      {safeAwardUrl ? (
+                        <a className="text-blue-600 hover:underline" href={safeAwardUrl} target="_blank" rel="noreferrer">
+                          原文
+                        </a>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </Card>

@@ -12,7 +12,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import NotFoundError, ValidationAppError
@@ -28,6 +28,7 @@ TOKEN_RANDOM_BYTES = 32
 PREFIX_DISPLAY_LENGTH = 12
 MAX_SCOPES = 80
 MAX_EXPIRES_DAYS = 3650
+LAST_USED_UPDATE_INTERVAL = timedelta(minutes=5)
 
 
 def generate_token_value() -> str:
@@ -163,8 +164,20 @@ async def authenticate_api_token(
     creator = await load_user_context(session, token.created_by)
     if creator is None or creator.tenant_id != token.tenant_id:
         return None
-    token.last_used_at = now
-    await session.commit()
+    last_used = token.last_used_at
+    if last_used is not None and last_used.tzinfo is None:
+        last_used = last_used.replace(tzinfo=UTC)
+    if last_used is None or now - last_used >= LAST_USED_UPDATE_INTERVAL:
+        cutoff = now - LAST_USED_UPDATE_INTERVAL
+        await session.execute(
+            update(ApiToken)
+            .where(
+                ApiToken.id == token.id,
+                or_(ApiToken.last_used_at.is_(None), ApiToken.last_used_at <= cutoff),
+            )
+            .values(last_used_at=now)
+        )
+        await session.commit()
     return CurrentUser(
         id=creator.id,
         tenant_id=creator.tenant_id,

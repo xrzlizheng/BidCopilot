@@ -31,7 +31,7 @@ MAX_SIMILARITY_FILES = 10
 
 
 async def _read(upload: UploadFile) -> tuple[str, bytes]:
-    content = await upload.read()
+    content = await upload.read(MAX_BYTES + 1)
     if len(content) > MAX_BYTES:
         raise ValidationAppError(f"{upload.filename}: 文件超过 20MB")
     return upload.filename or "document", content

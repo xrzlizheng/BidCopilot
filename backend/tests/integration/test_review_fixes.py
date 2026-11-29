@@ -542,6 +542,12 @@ async def test_export_endpoints_require_export_capability() -> None:
                 headers=engineer,
             )
             assert report.status_code == 403, report.text
+            ledger = await client.get(
+                "/api/v1/contract-records/"
+                "00000000-0000-0000-0000-000000000004/export",
+                headers=engineer,
+            )
+            assert ledger.status_code == 403, ledger.text
     finally:
         await cleanup_tenants([tenant_id])
 

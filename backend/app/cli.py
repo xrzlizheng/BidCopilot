@@ -1,14 +1,14 @@
 import argparse
 import asyncio
 import getpass
+import importlib
 import json
 from uuid import UUID
 
 from sqlalchemy import select
 
 from app.db.session import SessionLocal
-from app.modules.identity.models import Role, Tenant, User, UserRole
-from app.modules.identity.roles import SYSTEM_ROLES
+from app.modules.identity.models import Tenant
 
 
 async def repair_audit_chain(tenant_id: UUID | None, dry_run: bool) -> None:
@@ -36,10 +36,11 @@ def main() -> None:
     extra_handlers: dict = {}
     # 企业版扩展点：overlay 提供 cli_extra.py 时注册附加子命令（如 init-platform）。
     try:
-        from app.cli_extra import register_cli
-        register_cli(sub, extra_handlers)
+        _cli_extra = importlib.import_module("app.cli_extra")
     except ImportError:
         pass
+    else:
+        _cli_extra.register_cli(sub, extra_handlers)
 
     demo = sub.add_parser("seed-demo", help="seed an idempotent pilot demo tenant")
     demo.add_argument("--name", default="演示投标企业")

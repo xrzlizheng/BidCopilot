@@ -36,8 +36,11 @@ def can_read_org(user: CurrentUser, org_unit_id: UUID | None) -> bool:
         return can_read_all_assets(user)
     if can_manage_all_assets(user):
         return True
-    return _has_org(user, org_unit_id, "asset:read") or (
-        can_read_all_assets(user) and org_unit_id in user.org_unit_ids
+    return (
+        _has_org(user, org_unit_id, "asset:read")
+        or _has_org(user, org_unit_id, "asset:write")
+        or org_unit_id in user.managed_org_unit_ids
+        or (can_read_all_assets(user) and org_unit_id in user.org_unit_ids)
     )
 
 
@@ -57,7 +60,12 @@ def visibility_filter(user: CurrentUser, model: Any):
     conditions = []
     if can_read_all_assets(user):
         conditions.append(model.org_unit_id.is_(None))
-    read_orgs = set(user.org_unit_ids) | set(_org_ids_with(user, "asset:read"))
+    read_orgs = (
+        set(user.org_unit_ids)
+        | set(_org_ids_with(user, "asset:read"))
+        | set(_org_ids_with(user, "asset:write"))
+        | set(user.managed_org_unit_ids)
+    )
     if read_orgs:
         conditions.append(model.org_unit_id.in_(read_orgs))
     if not conditions:
