@@ -128,7 +128,7 @@
 | 项 | 命令/操作 | 结果 |
 |---|---|---|
 | 后端单测 | `pytest tests/unit -q` | 460 passed / 2 skipped |
-| 集成测试 | `DATABASE_URL=…:25432/bidcopilot_test pytest tests/integration/test_company_intel_mcp_api.py tests/integration/test_client_scope_api.py tests/integration/test_intel_watchlist_api.py -q` | passed（profile/batch/compare + 客户隔离 + 监控 + 交标回执 + 文件体检）。套餐计量属企业版，其测试不在社区版代码树内 |
+| 集成测试 | `DATABASE_URL=…:25432/bidcopilot_test pytest tests/integration/test_company_intel_mcp_api.py tests/integration/test_intel_watchlist_api.py -q` | passed（profile/batch/compare + 监控 + 交标回执 + 文件体检）。套餐计量与客户 scope 均属已退役/企业版范围，测试不在社区版代码树内 |
 | 镜像构建 | `docker compose -f deploy/allin1/docker-compose.yml build` | exit 0 |
 | 单容器重建 | `bash scripts/run_local_site.sh` | `bidcopilot-app` 重建、`/healthz` 200；最终镜像 ID `705f1eb5a2a2` |
 | 登录 | `POST /api/v1/auth/login`（demo） | 200 |
@@ -144,7 +144,7 @@
 | 合同页浏览器 | `/contracts` → 业务测试合同2 | 「合同相对方尽调」面板渲染，默认主体=甲方；虚构甲方查询返回 `empty`、字段留空（不伪造） |
 | 企业对比 HTTP | `POST /company-intel/compare`（华为/中兴） | 200 / `ok`，`api_calls=12`、`billing_units=12`；ranking 中兴 94.3 > 华为 93.7；上游 `risk_level=red` 并返回“建议深度排查” |
 | 项目页对比 UI | 项目页 → 加入两家 → 企业对比 | ranking 与四维评分渲染；`red` 徽标 + “请执行尽调摘要”提示；上游建议逐条展示 |
-| 客户隔离集成 | `test_client_scope_api.py` | 2 passed：跨客户列表过滤/详情 404、默认客户归属、无客户租户旧行为 |
+| 客户 scope 集成（已退役） | `test_client_scope_api.py` 已随 `0068_retire_client_scope` 一并删除 | 客户 scope 功能与测试均已退役，社区版代码树无此文件 |
 | 监控订阅集成 | `test_intel_watchlist_api.py` | 1 passed：首次建基线、风险变化写 `intel_watchlist` 通知 |
 | 客户页浏览器 | `/clients` → 新建客户 → 添加成员 | 客户列表/成员面板渲染，成员添加成功 |
 | 资产页客户与监控 | `/assets` → 新建企业选客户 → 工商自检 → 监控当前主体/立即检查 | 企业按客户归属；监控列表与检查状态渲染 |

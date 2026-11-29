@@ -17,8 +17,8 @@ BIDCOPILOT_DEMO_PASSWORD='<本地演示口令>' bash scripts/run_local_site.sh  
 
 # 4. 跑测试（集成测试默认打容器 PG 25432 口，容器起着就能跑；Windows 宿主 venv 启动器损坏，用基础 Python + PYTHONPATH）
 cd backend
-PYTHONPATH=".venv/Lib/site-packages" <基础Python> -m pytest tests/unit -q         # 单测+集成全量 986 passed / 2 skipped（2026-11-17 复验）
-MSYS_NO_PATHCONV=1 DATABASE_URL="postgresql+asyncpg://bidcopilot:bidcopilot@localhost:25432/bidcopilot_test" REDIS_URL="redis://127.0.0.1:6390/0" PYTHONPATH=".venv/Lib/site-packages" <基础Python> -m pytest -q   # 全量含集成（75 个集成文件，2026-11-17 实跑通过）
+PYTHONPATH=".venv/Lib/site-packages" <基础Python> -m pytest tests/unit -q         # 单测 792 passed / 2 skipped（2026-11-19 社区版实测）
+MSYS_NO_PATHCONV=1 DATABASE_URL="postgresql+asyncpg://bidcopilot:bidcopilot@localhost:25432/bidcopilot_test" REDIS_URL="redis://127.0.0.1:6390/0" PYTHONPATH=".venv/Lib/site-packages" <基础Python> -m pytest -q   # 全量含集成（74 个集成测试文件；2026-11-19 实跑 973 passed / 2 skipped）
 PYTHONPATH=".venv/Lib/site-packages" <基础Python> -m ruff check . && PYTHONPATH=".venv/Lib/site-packages" <基础Python> -m mypy app   # 静态检查（CI 同款）
 ```
 

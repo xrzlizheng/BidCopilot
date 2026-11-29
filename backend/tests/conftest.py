@@ -2,7 +2,7 @@ import os
 
 os.environ.setdefault(
     "DATABASE_URL",
-    "postgresql+asyncpg://bidcopilot:bidcopilot@localhost:55432/bidcopilot_test",
+    "postgresql+asyncpg://bidcopilot:bidcopilot@localhost:25432/bidcopilot_test",
 )
 os.environ.setdefault("JWT_SECRET_KEY", "test-secret-key-at-least-32-characters-long")
 os.environ.setdefault(
