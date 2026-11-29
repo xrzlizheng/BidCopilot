@@ -493,14 +493,18 @@ helm upgrade --install bidcopilot deploy/helm/bidcopilot \
   --namespace bidcopilot --create-namespace \
   --set secrets.databaseUrl='postgresql+asyncpg://...' \
   --set secrets.jwtSecretKey='<32+ chars>' \
+  --set secrets.modelSecretMasterKey='<base64 32 字节>' \
   --set secrets.minioAccessKey='...' \
   --set secrets.minioSecretKey='...' \
   --set ingress.enabled=true --set ingress.host=bidcopilot.example.com
 ```
 
 chart 为单体器件拓扑：单一 Deployment 消费 `bidcopilot:single`；多副本下调度器互斥由
-PostgreSQL advisory lock 保证（`app/db/locks.py`），副本可安全大于 1；数据库迁移由
-pre-install/pre-upgrade Job 执行；生产建议使用 `secrets.existingSecret`。
+PostgreSQL advisory lock 保证（`app/db/locks.py`），副本可安全大于 1；首次安装由
+Deployment `initContainer` 执行迁移（`alembic/env.py` 内含 PG advisory lock 串行化），
+升级（及使用 `secrets.existingSecret` 时）由迁移 Job 先于 Deployment 执行；生产建议使用
+`secrets.existingSecret`。若经 Ingress/反向代理接入，请在 `bidcopilot.env.TRUSTED_PROXY_CIDRS`
+填入代理网段以透传真实客户端 IP（供登录限流使用）。
 投产前请在有 K8s 的环境补首次 install 冒烟并记录输出（ADR-0001 的验证要求）。
 
 ### 备份、恢复与离线包

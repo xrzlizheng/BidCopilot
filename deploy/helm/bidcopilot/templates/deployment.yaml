@@ -22,6 +22,32 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      # 首次 install 时 Secret 与 Deployment 同批创建（pre-install hook 早于 Secret 无法挂载），
+      # 由 initContainer 在业务容器启动前执行 alembic upgrade head（env.py 内含 PG advisory lock 串行化多副本）。
+      initContainers:
+        - name: migrate
+          image: {{ include "bidcopilot.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["alembic", "upgrade", "head"]
+          workingDir: /opt/bidcopilot/backend
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bidcopilot.secretName" . }}
+                  key: DATABASE_URL
+            - name: JWT_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bidcopilot.secretName" . }}
+                  key: JWT_SECRET_KEY
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
       containers:
         - name: bidcopilot
           image: {{ include "bidcopilot.image" . }}
@@ -39,7 +65,7 @@ spec:
             # 外置数据层（ADR-0001）：不启动镜像内的 PostgreSQL/Redis/MinIO。
             - name: BIDCOPILOT_EXTERNAL_SERVICES
               value: "1"
-            # 迁移由 migration Job 统一执行，多副本不得各自 upgrade。
+            # 迁移已由 initContainer / migration Job 执行，业务容器不再重复 upgrade。
             - name: BIDCOPILOT_SKIP_MIGRATE
               value: "1"
           startupProbe:

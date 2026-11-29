@@ -6,7 +6,7 @@ metadata:
     {{- include "bidcopilot.labels" . | nindent 4 }}
     app.kubernetes.io/component: migration
   annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook": {{ if .Values.secrets.existingSecret }}pre-install,pre-upgrade{{ else }}pre-upgrade{{ end }}
     "helm.sh/hook-weight": "-5"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
@@ -29,9 +29,21 @@ spec:
           command: ["alembic", "upgrade", "head"]
           workingDir: /opt/bidcopilot/backend
           env:
-            # 口令不落 Job spec 明文，从 Secret 引用。
+            # 口令不落 Job spec 明文，从 Secret 引用；alembic/env.py 校验配置依赖 JWT_SECRET_KEY。
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ include "bidcopilot.secretName" . }}
                   key: DATABASE_URL
+            - name: JWT_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "bidcopilot.secretName" . }}
+                  key: JWT_SECRET_KEY
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi

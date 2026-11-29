@@ -20,6 +20,23 @@ docker exec "$CONTAINER" pg_dump -U "$PG_USER" -d "$PG_DB" -Fc > "$BACKUP_DIR_AB
 echo "==> backup minio"
 docker exec "$CONTAINER" sh -c 'tar czf - -C /data/minio .' > "$BACKUP_DIR_ABS/minio.tgz"
 
+echo "==> backup runtime keys"
+docker exec "$CONTAINER" sh -c '
+  cd /data || exit 1
+  keys=""
+  for f in jwt.key model-master.key minio-root.key; do
+    if [ -f "$f" ]; then
+      keys="$keys $f"
+    fi
+  done
+  if [ -n "$keys" ]; then
+    tar czf - $keys
+  fi
+' > "$BACKUP_DIR_ABS/keys.tgz"
+if [ ! -s "$BACKUP_DIR_ABS/keys.tgz" ]; then
+  rm -f "$BACKUP_DIR_ABS/keys.tgz"
+fi
+
 {
   echo "version=$(cat "$ROOT/VERSION")"
   echo "created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -27,8 +44,13 @@ docker exec "$CONTAINER" sh -c 'tar czf - -C /data/minio .' > "$BACKUP_DIR_ABS/m
 } > "$BACKUP_DIR_ABS/metadata.txt"
 
 echo "==> checksums"
+checksum_files=(postgres.dump minio.tgz metadata.txt)
+if [[ -f "$BACKUP_DIR_ABS/keys.tgz" ]]; then
+  chmod 600 "$BACKUP_DIR_ABS/keys.tgz"
+  checksum_files+=(keys.tgz)
+fi
 (
   cd "$BACKUP_DIR_ABS"
-  sha256sum postgres.dump minio.tgz metadata.txt > SHA256SUMS
+  sha256sum "${checksum_files[@]}" > SHA256SUMS
 )
 echo "backup complete: $BACKUP_DIR_ABS"

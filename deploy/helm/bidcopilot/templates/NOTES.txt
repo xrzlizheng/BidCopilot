@@ -11,8 +11,9 @@ Ingress 未启用。集群内访问：
 前置条件：
 - 外部 PostgreSQL / Redis / MinIO 已就绪且网络可达（values.redis.url / values.minio.endpoint；
   含口令的 DATABASE_URL 写入 Secret）。
-- 迁移 Job（pre-install/pre-upgrade hook）先于 Deployment 执行 alembic upgrade head；
-  升级前请先完成数据库备份。
+- 首次安装（secrets.create=true）由 Deployment initContainer 在业务容器前执行 alembic upgrade head；
+  升级（及使用 existingSecret 时）由迁移 Job（pre-upgrade/pre-install hook）先于 Deployment 执行，
+  迁移脚本内含 PostgreSQL advisory lock 防止多副本并发竞争；升级前请先完成数据库备份。
 - 镜像内不启动 PostgreSQL/Redis/MinIO（BIDCOPILOT_EXTERNAL_SERVICES=true），
   也不灌演示种子数据；确需演示账号时设置 BIDCOPILOT_SEED_DEMO=1。
 - 调度器多实例互斥由 PostgreSQL advisory lock 保证，副本可安全大于 1。

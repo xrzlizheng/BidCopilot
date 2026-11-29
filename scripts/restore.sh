@@ -32,6 +32,14 @@ if [[ "$CONFIRM" != "true" ]]; then
   [[ "$answer" == "RESTORE" ]] || { echo "aborted"; exit 1; }
 fi
 
+if [[ -f "$BACKUP_DIR_ABS/SHA256SUMS" ]]; then
+  echo "==> verify checksums"
+  (
+    cd "$BACKUP_DIR_ABS"
+    sha256sum -c SHA256SUMS
+  )
+fi
+
 echo "==> restore postgres"
 docker exec -i "$CONTAINER" pg_restore -U "$PG_USER" -d "$PG_DB" \
   --clean --if-exists --no-owner --no-privileges < "$BACKUP_DIR_ABS/postgres.dump"
@@ -39,6 +47,21 @@ docker exec -i "$CONTAINER" pg_restore -U "$PG_USER" -d "$PG_DB" \
 echo "==> restore minio"
 docker exec -i "$CONTAINER" sh -c 'rm -rf /data/minio/* && tar xzf - -C /data/minio' \
   < "$BACKUP_DIR_ABS/minio.tgz"
+
+if [[ -f "$BACKUP_DIR_ABS/keys.tgz" ]]; then
+  echo "==> restore runtime keys"
+  docker exec -i "$CONTAINER" sh -c '
+    mkdir -p /data &&
+    tar xzf - -C /data &&
+    for f in jwt.key model-master.key minio-root.key; do
+      if [ -f "/data/$f" ]; then
+        chmod 600 "/data/$f"
+      fi
+    done
+  ' < "$BACKUP_DIR_ABS/keys.tgz"
+else
+  echo "WARNING: $BACKUP_DIR_ABS/keys.tgz not found; skipping /data/*.key restore." >&2
+fi
 
 echo "restore complete. restart the container and verify /healthz:"
 echo "  docker restart $CONTAINER"

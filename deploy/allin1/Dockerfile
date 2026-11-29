@@ -49,6 +49,7 @@ COPY --from=frontend /app /opt/bidcopilot/frontend
 # S3 兼容实现。
 COPY --from=alpine/minio:RELEASE.2025-10-15T17-29-55Z /usr/local/bin/minio /usr/local/bin/minio
 COPY deploy/allin1/nginx.conf /etc/nginx/sites-available/default
+RUN touch /etc/nginx/realip.conf
 
 # 构建期预热 MinerU basic 档模型进镜像（ONNX 小模型，纯 CPU）。
 # 模型权重不进 git；运行期 MINERU_MODEL_SOURCE=local 强制离线读镜像内模型，

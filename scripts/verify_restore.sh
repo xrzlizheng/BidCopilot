@@ -11,8 +11,12 @@ if ! docker inspect "$CONTAINER" >/dev/null 2>&1; then
   exit 1
 fi
 
-PG_USER="${PG_USER:-$(docker exec "$CONTAINER" printenv POSTGRES_USER)}"
-PG_DATABASE="${PG_DATABASE:-$(docker exec "$CONTAINER" printenv POSTGRES_DB)}"
+if [[ -z "${PG_USER:-}" ]]; then
+  PG_USER="$(docker exec "$CONTAINER" sh -c 'printf "%s" "${POSTGRES_USER:-bidcopilot}"')"
+fi
+if [[ -z "${PG_DATABASE:-}" ]]; then
+  PG_DATABASE="$(docker exec "$CONTAINER" sh -c 'printf "%s" "${POSTGRES_DB:-bidcopilot}"')"
+fi
 for value in "$PG_USER" "$PG_DATABASE" "$TMP_DB"; do
   [[ "$value" =~ ^[A-Za-z0-9_]+$ ]] || { echo "invalid identifier: $value" >&2; exit 1; }
 done

@@ -152,6 +152,12 @@ def frontend_licenses() -> list[tuple[str, str]] | None:
         return None
     rows: list[tuple[str, str]] = []
     if isinstance(payload, dict):
+        if "error" in payload:
+            print(
+                f"error: pnpm licenses reported error ({payload['error']}), frontend licenses were NOT checked",
+                file=sys.stderr,
+            )
+            return None
         for license_name, packages in payload.items():
             if isinstance(packages, list):
                 for package in packages:
@@ -170,14 +176,15 @@ def frontend_licenses() -> list[tuple[str, str]] | None:
 
 def check(rows: list[tuple[str, str]], label: str) -> list[str]:
     violations: list[str] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for name, license_name in rows:
         if name in {"bidcopilot-backend"}:
             continue
         normalized = normalize(license_name)
-        if normalized in seen:
+        key = (normalize(name), normalized)
+        if key in seen:
             continue
-        seen.add(normalized)
+        seen.add(key)
         if not is_allowed(license_name):
             violations.append(f"{label}: {name} uses unapproved license {license_name}")
     return violations

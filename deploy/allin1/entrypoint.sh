@@ -1,6 +1,50 @@
 #!/bin/bash
 set -euo pipefail
 
+: "${BIDCOPILOT_DEMO_PASSWORD:=}"
+
+# 在启动任何服务、数据库迁移或密钥初始化前先校验外部配置并生成 nginx realip 配置（fail-fast）。
+if [ "${BIDCOPILOT_SEED_DEMO:-0}" = "1" ] && [ -z "$BIDCOPILOT_DEMO_PASSWORD" ]; then
+  echo "BIDCOPILOT_SEED_DEMO=1 requires BIDCOPILOT_DEMO_PASSWORD" >&2
+  exit 1
+fi
+
+: > /etc/nginx/realip.conf
+if [ -n "${TRUSTED_PROXY_CIDRS:-}" ]; then
+  PY_BIN="$(command -v python3 || command -v python || true)"
+  if [ -z "$PY_BIN" ]; then
+    echo "python3 is required to validate TRUSTED_PROXY_CIDRS" >&2
+    exit 1
+  fi
+  "$PY_BIN" - /etc/nginx/realip.conf <<'PYEOF'
+import ipaddress
+import os
+import re
+import sys
+
+raw = os.environ.get("TRUSTED_PROXY_CIDRS", "")
+lines: list[str] = []
+for part in raw.split(","):
+    entry = part.strip()
+    if not entry:
+        continue
+    if not re.fullmatch(r"[0-9a-fA-F.:]+(?:/[0-9]{1,3})?", entry):
+        print(f"invalid TRUSTED_PROXY_CIDRS entry: {entry}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        ipaddress.ip_network(entry, strict=False)
+    except ValueError:
+        print(f"invalid TRUSTED_PROXY_CIDRS entry: {entry}", file=sys.stderr)
+        sys.exit(1)
+    lines.append(f"set_real_ip_from {entry};\n")
+
+if lines:
+    lines.append("real_ip_header X-Forwarded-For;\nreal_ip_recursive on;\n")
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    fh.writelines(lines)
+PYEOF
+fi
+
 : "${DATABASE_URL:=postgresql+asyncpg://bidcopilot:bidcopilot@127.0.0.1:5432/bidcopilot}"
 : "${MINIO_ROOT_USER:=bidcopilot}"
 # 不使用弱默认口令：未显式提供时生成随机口令并持久化，重启后客户端仍可连接。
@@ -16,7 +60,6 @@ if [ -z "${MINIO_ROOT_PASSWORD:-}" ]; then
 fi
 : "${MINIO_ACCESS_KEY:=$MINIO_ROOT_USER}"
 : "${MINIO_SECRET_KEY:=$MINIO_ROOT_PASSWORD}"
-: "${BIDCOPILOT_DEMO_PASSWORD:=}"
 
 # 外置数据层开关（ADR-0001）：=1 时 PostgreSQL/Redis/MinIO 由外部提供
 # （K8s / VM 分离部署 / SaaS），本容器只运行应用与 nginx；演示种子数据
@@ -101,7 +144,7 @@ if [ "$EXTERNAL_SERVICES" != "1" ]; then
 fi
 
 cd /opt/bidcopilot/backend
-# K8s 形态由 migration Job（helm pre-install/pre-upgrade）执行迁移，避免多副本重复升级。
+# K8s 形态由 initContainer（首次安装）与 migration Job（升级/existingSecret）执行迁移，避免多副本重复升级。
 if [ "${BIDCOPILOT_SKIP_MIGRATE:-0}" != "1" ]; then
   alembic upgrade head
 fi

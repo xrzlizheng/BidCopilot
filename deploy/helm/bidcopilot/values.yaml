@@ -43,13 +43,16 @@ bidcopilot:
     WEBHOOK_RETRY_BACKOFF_SECONDS: "0.5"
     WEBHOOK_ALLOWED_HOSTS: ""
     WEBHOOK_ALLOW_PRIVATE_URL: "false"
+    # 反向代理/Ingress 可信网段（逗号分隔 CIDR，如 "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"）；
+    # 留空时容器内 nginx 始终将 X-Real-IP 设为直连对端 IP，防止客户端伪造头绕过登录限流。
+    TRUSTED_PROXY_CIDRS: ""
   resources:
     requests:
-      cpu: 250m
-      memory: 512Mi
-    limits:
-      cpu: "1"
+      cpu: 500m
       memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
   # 慢启动预算：首启含数据库迁移与 Next.js 冷启动，startupProbe 给足 5 分钟。
   startupProbe:
     periodSeconds: 10
@@ -75,11 +78,10 @@ secrets:
   create: true
   name: bidcopilot-secrets
   existingSecret: ""
-  # 必填：含口令的数据库连接串；32 字符以上的 JWT 签名密钥。
+  # 必填：含口令的数据库连接串；32 字符以上的 JWT 签名密钥；base64 32 字节加密主密钥。
+  # （K8s 多副本不得依赖每 Pod 随机生成的本地密钥，否则加解密与会话无法跨副本一致。）
   databaseUrl: ""
   jwtSecretKey: ""
-  # 加密主密钥：base64 32 字节；K8s 形态建议由 Secret 管理注入，勿写版本库。
-  # 留空时加密能力（模型 Key / Webhook secret）不可用，接口返回 503。
   modelSecretMasterKey: ""
   # 可选：留空则对应能力不启用。
   minioAccessKey: ""
@@ -96,6 +98,8 @@ ingress:
   className: nginx
   annotations:
     nginx.ingress.kubernetes.io/proxy-body-size: "25m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
   host: bidcopilot.local
   tls: []
 
