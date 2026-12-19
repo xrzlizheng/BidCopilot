@@ -36,6 +36,7 @@ async def record_ai_usage(
     word_count: int = 0,
     model: str | None = None,
     created_by: UUID | None = None,
+    commit: bool = True,
 ) -> AiUsageLedger:
     entry = AiUsageLedger(
         tenant_id=tenant_id,
@@ -48,8 +49,9 @@ async def record_ai_usage(
         created_by=created_by,
     )
     session.add(entry)
-    await session.commit()
-    await session.refresh(entry)
+    if commit:
+        await session.commit()
+        await session.refresh(entry)
     return entry
 
 

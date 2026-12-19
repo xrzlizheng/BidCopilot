@@ -1,3 +1,4 @@
+import logging
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -7,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import QuotaExceededError
 from app.modules.costs.quota import release_paid_call, reserve_paid_call
+from app.modules.costs.service import query_hash, record_gateway_call
 from app.modules.gateway.keeprisk_adapter import KeepRiskTenderAdapter, OpportunityQuery
 from app.modules.opportunities.models import (
     AwardRecord,
@@ -14,6 +16,8 @@ from app.modules.opportunities.models import (
     OpportunitySnapshot,
     SourceSyncRun,
 )
+
+logger = logging.getLogger("bidcopilot.opportunities.sync")
 
 
 class OpportunitySyncService:
@@ -60,6 +64,29 @@ class OpportunitySyncService:
         run.charged = result.charged
         # DataResult.status 原样落库：ok/empty/rate_limited/unauthorized/... 不再二值化。
         run.source_status = result.status.value
+
+        # 立刻记账：配额在调用前已预占，若余额在此处之后、路由层记账之前中断，
+        # 就会留下「配额扣了、台账没有」的差额。记账幂等：有 order_no 时按订单号，
+        # 没有订单号（限流/不可用失败）时按 sync run 去重。
+        try:
+            await record_gateway_call(
+                self.session,
+                tenant_id=run.tenant_id,
+                pcode=run.pcode,
+                operation="opportunity.list",
+                status=run.source_status or run.status,
+                order_no=run.gateway_order_no,
+                charged=run.charged,
+                rows=run.rows_fetched,
+                query_hash_value=query_hash(run.query_json),
+                resource_type="source_sync_run",
+                resource_id=str(run.id),
+                created_by=run.created_by,
+            )
+        except Exception:
+            logger.warning(
+                "opportunity sync bookkeeping failed for run %s", run.id, exc_info=True
+            )
 
         if not result.is_success:
             run.status = "failed"

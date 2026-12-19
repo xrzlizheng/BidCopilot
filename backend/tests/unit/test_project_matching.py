@@ -86,3 +86,62 @@ def test_decision_levels() -> None:
         [{"coverage_status": "covered", "missing_evidence": []}],
     )
     assert no_go["status"] == "No-Go"
+
+
+def test_no_qualification_or_missing_matrix_never_suggests_unconditional_go() -> None:
+    missing_clock = legacy_decision_payload(
+        [{"status": "PASS"}], [{"coverage_status": "covered"}], deadline_known=False
+    )
+    assert missing_clock["status"] == "Conditional Go"
+    assert "投标截止时间未确认" in missing_clock["summary"]
+    text_only = match_scoring_item("技术方案", "系统架构", {})
+    result = legacy_decision_payload([], [text_only])
+    assert result["status"] == "Conditional Go"
+    assert "需正文响应 1" in result["factors"][1]["value"]
+    assert "未识别" in result["summary"]
+    assert legacy_decision_payload([{"status": "PASS"}], [])["status"] == "Conditional Go"
+    assert legacy_decision_payload([{"status": "FAIL"}], [])["status"] == "No-Go"
+
+
+def test_decision_hard_veto_forces_no_go_even_when_qualification_and_evidence_pass() -> None:
+    """硬否决（如投标截止已过）与资格/证据覆盖无关：legacy 也不能给出可投结论。"""
+    vetoes = [{"code": "DEADLINE_PASSED", "label": "投标截止已过", "reason": "项目已过投标截止时间"}]
+    payload = legacy_decision_payload(
+        [{"status": "PASS"}, {"status": "PASS"}],
+        [{"coverage_status": "covered", "missing_evidence": []}],
+        vetoes,
+    )
+    assert payload["status"] == "No-Go"
+    assert payload["summary"] == "存在硬否决：投标截止已过"
+    assert {"name": "硬否决", "value": "投标截止已过"} in payload["factors"]
+
+    # 无否决时口径不变
+    assert legacy_decision_payload(
+        [{"status": "PASS"}], [{"coverage_status": "covered", "missing_evidence": []}], []
+    )["status"] == "Go"
+
+
+def test_qualification_picks_best_candidate_when_older_cert_is_expired() -> None:
+    """同名资质/人员证书存在多条记录（如旧证已过期、新证有效且等级达标）时择优判 PASS。"""
+    assets = {
+        "qualifications": [
+            {"id": "q-old", "name": "信息系统集成", "level": "二级", "valid_to": "2020-01-01"},
+            {"id": "q-low", "name": "信息系统集成", "level": "三级", "valid_to": "2028-01-01"},
+            {"id": "q-valid", "name": "信息系统集成", "level": "一级", "valid_to": "2028-06-01"},
+        ],
+        "personnel": [
+            {"id": "p-old", "name": "李四", "cert_type": "PMP", "valid_to": "2020-01-01"},
+            {"id": "p-valid", "name": "王五", "cert_type": "PMP", "valid_to": "2028-06-01"},
+        ],
+        "performances": [],
+        "credits": [],
+    }
+    requirements = [
+        {"category": "QUALIFICATION", "text": "投标人须具备信息系统集成二级及以上资质", "level": "二级"},
+        {"category": "PERSONNEL", "text": "项目经理须具备 PMP 证书"},
+    ]
+    results = qualification_matches(requirements, assets, date(2026, 11, 10))
+    assert results[0]["status"] == "PASS"
+    assert results[0]["matched_asset_ids"] == ["q-valid"]
+    assert results[1]["status"] == "PASS"
+    assert results[1]["matched_asset_ids"] == ["p-valid"]

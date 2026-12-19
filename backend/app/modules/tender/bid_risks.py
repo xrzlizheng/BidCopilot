@@ -20,6 +20,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from app.modules.tender.options import extract_options
+
 # 风险等级：blocker=不满足即废标；high=极可能废标或大幅扣分；medium=需评估
 RISK_LEVELS = ("blocker", "high", "medium")
 
@@ -47,9 +49,6 @@ PERFORMANCE_AMOUNT = re.compile(
     r"(?:金额|价款)?[^。；]{0,6}?(?:不低于|不少于|达到|≥)\s*(?P<amount>\d[\d,.]*)\s*(?P<unit>万元|元)"
 )
 
-CONSORTIUM_REJECT = re.compile(r"不(?:接受|允许|得)[^。；]{0,10}联合体")
-CONSORTIUM_ALLOW = re.compile(r"(?:接受|允许)[^。；]{0,10}联合体")
-
 # 分公司规则要收紧：真实文件里「分公司」常出现在证照清单（「分公司营业执照复印件」），
 # 那不是限制条款。要求句子里同时出现「资质/资格」与「使用/沿用/认可」这类语义。
 BRANCH_CLAUSE = re.compile(
@@ -58,9 +57,6 @@ BRANCH_CLAUSE = re.compile(
     r"|(?:资质|资格|业绩)[^。；]{0,40}?(?:分公司|分支机构)[^。；]{0,20}?(?:使用|沿用|认可)"
 )
 BRANCH_ALLOW = re.compile(r"分公司[^。；]{0,20}?(?:可以|可|允许)[^。；]{0,20}?(?:使用|借用|沿用)")
-
-SME_DECLARATION = re.compile(r"中小企业声明函")
-SME_ONLY = re.compile(r"(?:专门|仅|只)[^。；]{0,6}面向[^。；]{0,8}中小企业")
 
 LOCAL_REGISTER = re.compile(
     r"(?:本地|本市|本省|辖区内|注册地)[^。；]{0,12}?"
@@ -97,32 +93,11 @@ RULES: tuple[RiskRule, ...] = (
         "单个合同金额不达标不计入有效业绩，需核对合同原件金额",
     ),
     RiskRule(
-        "consortium_rejected",
-        "不接受联合体投标",
-        "blocker",
-        CONSORTIUM_REJECT,
-        "资质不全时无法通过联合体补齐，需独立满足全部资格条件",
-    ),
-    RiskRule(
         "branch_qualification",
         "分公司资质使用限制",
         "high",
         BRANCH_CLAUSE,
         "分公司能否使用总公司资质各地口径不同，无明确允许时按不可用准备",
-    ),
-    RiskRule(
-        "sme_declaration",
-        "中小企业声明函",
-        "blocker",
-        SME_DECLARATION,
-        "专门面向中小企业的项目，声明函缺失或填写不符即废标（不是扣分）",
-    ),
-    RiskRule(
-        "sme_only_scope",
-        "专门面向中小企业",
-        "high",
-        SME_ONLY,
-        "非中小企业不得参与，需先确认企业规模划型（按行业标准，非自认定）",
     ),
     RiskRule(
         "local_requirement",
@@ -171,28 +146,53 @@ def _to_int(value: str) -> int | None:
     return _CN_COUNT.get(value)
 
 
-def _span(block: Any) -> dict[str, Any]:
+def _span(block: Any, quote: str) -> dict[str, Any]:
     return {
         "block_index": getattr(block, "index", None),
+        "page": getattr(block, "page", None),
         "table_index": getattr(block, "table_index", None),
         "row": getattr(block, "row", None),
         "col": getattr(block, "col", None),
         "kind": getattr(block, "kind", None),
-        "quote": (getattr(block, "text", "") or "")[:200],
+        "quote": quote[:200],
     }
 
 
 def extract_bid_risks(blocks: list[Any]) -> dict[str, Any]:
     """抽取投标风险点，返回 {items: [...], summary: {...}, flags: {...}}。
 
-    同一 block 命中同一规则只记一次；同一规则在多处出现则分别记录，
-    因为不同章节的要求可能不一致（正文 vs 前附表），这种矛盾本身就该被看到。
+    单条款风险去重；涉及项目选择的风险只从一致的明确答案派生。
     """
     items: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
-    # 同一规则在多处出现（正文 + 前附表 + 编制说明）时只保留信息量最大的一条，
-    # 否则「专门面向中小企业」会在真实文件里重复 6 次，把真正的门槛淹没。
+    # 同一规则在多处出现（正文 + 前附表 + 编制说明）时只保留一条代表性证据。
     best_by_code: dict[str, dict[str, Any]] = {}
+
+    options = extract_options(blocks)
+    for code, evidence, trigger, name, level, hint in (
+        (
+            "consortium_rejected", options.consortium, False, "不接受联合体投标", "blocker",
+            "资质不全时无法通过联合体补齐，需独立满足全部资格条件",
+        ),
+        (
+            "sme_only_scope", options.sme, True, "专门面向中小企业", "high",
+            "非中小企业不得参与，需先确认企业规模划型（按行业标准，非自认定）",
+        ),
+        (
+            "sme_declaration", options.declaration, True, "中小企业声明函", "blocker",
+            "核对声明函适用条件，专门面向中小企业的项目须防止声明函缺失或填写不符",
+        ),
+    ):
+        if evidence is not None and evidence.value is trigger:
+            best_by_code[code] = {
+                "code": code,
+                "name": name,
+                "level": level,
+                "hint": hint,
+                "quote": evidence.quote[:200],
+                "source_span": _span(evidence.block, evidence.quote),
+            }
+            items.append(best_by_code[code])
 
     for block in blocks:
         text = (getattr(block, "text", "") or "").strip()
@@ -212,7 +212,7 @@ def extract_bid_risks(blocks: list[Any]) -> dict[str, Any]:
                 "level": rule.level,
                 "hint": rule.hint,
                 "quote": text[:200],
-                "source_span": _span(block),
+                "source_span": _span(block, text),
             }
             if rule.code == "performance_threshold":
                 years = _to_int(match.group("years"))
@@ -238,14 +238,12 @@ def extract_bid_risks(blocks: list[Any]) -> dict[str, Any]:
     items = sorted(best_by_code.values(), key=lambda item: RISK_LEVELS.index(item["level"]))
 
     flags = {
-        "consortium_allowed": any(
-            CONSORTIUM_ALLOW.search(getattr(block, "text", "") or "") for block in blocks
-        )
-        and not any(item["code"] == "consortium_rejected" for item in items),
+        "consortium_allowed": options.consortium is not None and options.consortium.value,
         "branch_allowed": any(
             BRANCH_ALLOW.search(getattr(block, "text", "") or "") for block in blocks
         ),
-        "sme_only": any(item["code"] == "sme_only_scope" for item in items),
+        "sme_only": options.sme is not None and options.sme.value,
+        "sme_unrestricted": options.sme is not None and not options.sme.value,
         "original_required": any(item["code"] == "original_document" for item in items),
         "credit_query_required": any(
             item["code"] == "credit_query_evidence" for item in items
@@ -275,8 +273,8 @@ def extract_bid_risks(blocks: list[Any]) -> dict[str, Any]:
 # 用户看到「中小企业声明函（缺即废）」还不够，得知道开标那天要带什么。
 _MUST_BRING: dict[str, dict[str, Any]] = {
     "sme_declaration": {
-        "item": "《中小企业声明函》原件（按第六章格式，加盖公章）",
-        "why": "本项目专门面向中小企业，缺失或与实际不符即废标",
+        "item": "《中小企业声明函》（按招标文件规定的格式提交）",
+        "why": "原文要求提供声明函，请核对适用条件及填写内容",
         "critical": True,
     },
     "sme_only_scope": {

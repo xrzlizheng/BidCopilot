@@ -68,7 +68,7 @@ describe("EnterpriseIntelPanel", () => {
     expect(await screen.findByText(/当前主体：示例科技有限公司/)).toBeTruthy();
   });
 
-  it("passes through non-ok status", async () => {
+  it("shows non-ok status in Chinese", async () => {
     vi.mocked(apiFetch).mockResolvedValueOnce({
       ...OK,
       status: "unavailable",
@@ -82,8 +82,27 @@ describe("EnterpriseIntelPanel", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "信用评分" }));
 
-    expect(await screen.findByText(/mcp_not_configured/)).toBeTruthy();
-    expect(screen.getByText("unavailable")).toBeTruthy();
+    expect(await screen.findByText(/MCP 接入未配置（mcp_not_configured）/)).toBeTruthy();
+    expect(screen.getByText("不可用")).toBeTruthy();
+    expect(screen.queryByText("unavailable")).toBeNull();
+  });
+
+  it("分节失败显示中文分节名与状态，并保留原始码", async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      ...OK,
+      data: { sections: [] },
+      warnings: [
+        { code: "shareholders", message: "股东: timeout" },
+        { code: "equity_pledge", message: "股权质押: http_500" },
+      ],
+    });
+    render(<EnterpriseIntelPanel companyName="示例科技有限公司" />);
+
+    fireEvent.click(screen.getByRole("button", { name: "尽调摘要" }));
+
+    expect(await screen.findByText(/股东（shareholders）：请求超时/)).toBeTruthy();
+    expect(screen.getByText(/股权质押（equity_pledge）：上游返回 500/)).toBeTruthy();
+    expect(screen.getByText(/2 个分节未成功/)).toBeTruthy();
   });
 
   it("requests due diligence with digest sections", async () => {
@@ -102,6 +121,48 @@ describe("EnterpriseIntelPanel", () => {
     const body = JSON.parse(String(init?.body));
     expect(body.ent_name).toBe("示例科技有限公司");
     expect(body.sections).toBe("basic,shareholders,beneficial_owner,equity_pledge");
-    expect(await screen.findByText(/风险等级 green/)).toBeTruthy();
+    expect(await screen.findByText(/风险等级 低风险/)).toBeTruthy();
+    expect(screen.queryByText(/风险等级 green/)).toBeNull();
+  });
+
+  it("尽调分节状态徽标显示中文，不暴露上游状态码", async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      ...OK,
+      data: {
+        risk_summary: { overall_level: "yellow", red_count: 0, yellow_count: 1 },
+        sections: [
+          { key: "basic", title: "工商基本信息", status: "ok", digest: { summary: "正常" } },
+          { key: "shareholders", title: "股东", status: "timeout", digest: { summary: "" } },
+        ],
+      },
+    });
+    render(<EnterpriseIntelPanel companyName="示例科技有限公司" />);
+
+    fireEvent.click(screen.getByRole("button", { name: "尽调摘要" }));
+
+    expect(await screen.findByText(/风险等级 中风险/)).toBeTruthy();
+    expect(screen.getByText("请求超时")).toBeTruthy();
+    expect(screen.queryByText("timeout")).toBeNull();
+    expect(screen.queryByText("ok")).toBeNull();
+  });
+
+  it("分节缺少上游标题时用分节码中文名兜底", async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      ...OK,
+      data: {
+        risk_summary: { overall_level: "green", red_count: 0, yellow_count: 0 },
+        sections: [
+          { key: "beneficial_owner", title: "", status: "ok", digest: { summary: "无" } },
+          { key: "shareholders", title: "股东", status: "ok", digest: { summary: "正常" } },
+        ],
+      },
+    });
+    render(<EnterpriseIntelPanel companyName="示例科技有限公司" />);
+
+    fireEvent.click(screen.getByRole("button", { name: "尽调摘要" }));
+
+    expect(await screen.findByText("受益所有人")).toBeTruthy();
+    expect(screen.getByText("股东")).toBeTruthy();
+    expect(screen.queryByText("beneficial_owner")).toBeNull();
   });
 });

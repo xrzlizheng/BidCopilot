@@ -58,9 +58,10 @@ class KeepRiskClient:
 
     def _require_config(self) -> tuple[str, str]:
         if not self.base_url:
-            raise KeepRiskConfigError("KEEPRISK_API_BASE_URL is not configured")
+            # 面向用户的消息，不暴露环境变量名；日志/排查仍可从 error_code=config_missing 定位。
+            raise KeepRiskConfigError("尚未配置 KeepRisk 接入：缺少 API 地址，请联系管理员")
         if not self.app_code:
-            raise KeepRiskConfigError("KEEPRISK_APP_CODE is not configured")
+            raise KeepRiskConfigError("尚未配置 KeepRisk 接入：缺少 App Code，请联系管理员")
         return self.base_url, self.app_code
 
     async def query(self, pcode: str, body: dict[str, Any]) -> GatewayEnvelope:
@@ -79,7 +80,10 @@ class KeepRiskClient:
                 response = await client.post(base_url, json=body, headers=headers)
                 response.raise_for_status()
         except httpx.HTTPError as exc:
-            raise KeepRiskTransportError(f"KeepRisk request failed: {exc}") from exc
+            # 超时类异常 str(exc) 常为空，会得到「KeepRisk request failed: 」这种没法排查的消息；
+            # 空消息时退回异常类名（ReadTimeout / ConnectError），至少能定位到失败类型。
+            detail = str(exc).strip() or exc.__class__.__name__
+            raise KeepRiskTransportError(f"KeepRisk request failed: {detail}") from exc
 
         raw = response.content
         if len(raw) > self.max_response_bytes:

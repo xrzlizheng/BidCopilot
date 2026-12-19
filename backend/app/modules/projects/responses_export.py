@@ -6,7 +6,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from app.core.spreadsheet import active_sheet, excel_row
+from app.core.spreadsheet import active_sheet, brand_workbook, excel_row
 from app.modules.projects.export_branding import ExportBranding, append_branding_row
 
 STATUS_LABELS = {
@@ -51,6 +51,11 @@ def build_responses_xlsx(
     branding: ExportBranding | None = None,
 ) -> bytes:
     workbook = Workbook()
+    brand_workbook(
+        workbook,
+        title="投标响应清单",
+        creator=branding.name if branding else "BidCopilot",
+    )
     summary = active_sheet(workbook)
     summary.title = "Summary"
     summary["A1"] = "BidCopilot 逐条响应 / 偏离表"

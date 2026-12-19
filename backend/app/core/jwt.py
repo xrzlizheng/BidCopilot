@@ -65,7 +65,7 @@ def decode_token(token: str, expected_type: str) -> dict[str, Any]:
             token,
             settings.JWT_SECRET_KEY,
             algorithms=["HS256"],
-            options={"require": ["exp", "iat", "sub", "tid", "typ", "jti"]},
+            options={"require": ["exp", "iat", "sub", "tid", "typ", "jti", "ver"]},
         )
     except jwt.PyJWTError as exc:
         raise TokenError("invalid token") from exc

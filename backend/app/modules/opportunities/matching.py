@@ -206,7 +206,9 @@ def explain_opportunity(
         risks.append("未配置订阅，当前为默认排序")
     elif not hit_any:
         risks.append("未命中当前启用订阅，需人工判断")
-    if budget is None:
+    # 中标/合同公告本来就不披露预算（真正要看的是中标金额），
+    # 对它报「预算金额缺失」只是噪音。
+    if budget is None and opportunity.info_type != "award":
         risks.append("预算金额缺失")
     if opportunity.bid_deadline is not None and opportunity.bid_deadline < datetime.now(UTC):
         risks.append("投标截止已过")

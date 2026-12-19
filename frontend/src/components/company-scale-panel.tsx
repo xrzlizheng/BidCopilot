@@ -63,6 +63,14 @@ export function CompanyScalePanel({ company }: { company?: Company }) {
     retry: false,
   });
 
+  // 后端会把工商行业文本（如「信息通信」）归一成规范键（如 telecom）并在 basis 里使用；
+  // 下拉框只认规范键，所以用后端结果回填，避免「判定依据按信息传输业算，下拉框却是请选择」。
+  useEffect(() => {
+    const canonical = scale.data?.industry;
+    if (!canonical) return;
+    setIndustry((current) => current || canonical);
+  }, [scale.data?.industry]);
+
   const history = useQuery({
     queryKey: ["company-scale-history", company?.id],
     queryFn: () => apiFetch<ScaleHistoryEntry[]>(`/companies/${company?.id}/scale-history`),
@@ -196,6 +204,23 @@ export function CompanyScalePanel({ company }: { company?: Company }) {
               </option>
             ))}
           </Select>
+          {/* 说明行业来源与「清空后回退」的行为：这两点原本只能靠猜。 */}
+          <span className="mt-1 block text-[11px] leading-4 text-slate-400">
+            {company?.enterprise_industry ? (
+              "当前行业为人工填写"
+            ) : industry ? (
+              `当前行业取自工商数据（${company?.industry ?? "工商行业"}）`
+            ) : scale.data?.industry_label ? (
+              // 清空选择后后端仍按工商行业算，这里必须说清楚用的是哪个行业。
+              `未手动选择，将按工商行业（${scale.data.industry_label}）计算`
+            ) : (
+              // 工商数据也没有行业时给下一步，否则用户只看到「请选择」不知从何下手。
+              <span className="text-amber-700">
+                工商数据里没有可用行业，请按营业执照主营范围手动选择；未选择时无法给出划型结论。
+              </span>
+            )}
+            {industry ? "；清空选择后，系统会回退按工商行业计算。" : ""}
+          </span>
         </label>
         <label className="text-xs text-slate-600">
           从业人员（人）

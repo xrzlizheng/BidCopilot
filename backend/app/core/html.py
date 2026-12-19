@@ -1,5 +1,6 @@
 import html as html_lib
 import re
+from urllib.parse import urlsplit
 
 import nh3
 
@@ -78,7 +79,10 @@ def safe_source_url(value: str | None) -> str | None:
     if not value:
         return None
     value = value.strip()
-    # scheme 大小写不敏感（HTTP:// 也是合法链接），保留原始大小写返回。
-    if value.lower().startswith(("http://", "https://")):
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    parsed = urlsplit(value)
+    # scheme 大小写不敏感（HTTP:// 也是合法链接），同时要求有非空 host。
+    if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
         return value
     return None

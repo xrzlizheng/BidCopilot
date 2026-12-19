@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { apiFetch, apiFetchBlob } from "@/lib/api";
 import { useAuthStore } from "@/lib/auth-store";
+import { ConfirmProvider } from "./confirm-dialog";
 import { ContractLifecyclePanel } from "./contract-lifecycle-panel";
 
 vi.mock("@/lib/api", () => ({
@@ -102,7 +103,9 @@ function renderPanel() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <ContractLifecyclePanel recordId="r1" />
+      <ConfirmProvider>
+        <ContractLifecyclePanel recordId="r1" />
+      </ConfirmProvider>
     </QueryClientProvider>,
   );
 }
@@ -141,18 +144,22 @@ describe("ContractLifecyclePanel", () => {
 
     await screen.findByText("某政务云运维合同");
     // 概览页签：主数据与草稿免责声明
-    expect(screen.getByText("CNY 1000000.00")).toBeInTheDocument();
+    expect(screen.getByText("CNY 1,000,000.00")).toBeInTheDocument();
     expect(screen.getByText(/机器生成草稿，需法务复核/)).toBeInTheDocument();
 
     // 条款页签：草稿条款与来源追溯
     fireEvent.click(screen.getByRole("button", { name: /^条款/ }));
     expect(screen.getByText("合同价款（依据投标承诺）", { exact: false })).toBeInTheDocument();
-    expect(screen.getByText("来源：bid_commitment")).toBeInTheDocument();
+    expect(screen.getByText("来源：投标承诺")).toBeInTheDocument();
 
     // 履约页签：台账汇总
     fireEvent.click(screen.getByRole("button", { name: /^履约/ }));
     expect(screen.getByText("CNY 0.30")).toBeInTheDocument();
     expect(screen.getByText("CNY 0.20")).toBeInTheDocument();
+    // 流水行金额与 KPI 同口径（带币种 + 两位小数），不能只显示裸数字 0.1
+    expect(screen.getAllByText("CNY 0.10").length).toBeGreaterThan(1);
+    // 保证金/质保金也要带币种，不能只有这一格没有单位
+    expect(screen.getByText("CNY 0.00 / 0.00")).toBeInTheDocument();
 
     // 变更页签：变更记录
     fireEvent.click(screen.getByRole("button", { name: /^变更/ }));
@@ -184,6 +191,40 @@ describe("ContractLifecyclePanel", () => {
     expect(document.querySelector('a[href*="/contract-records/r1/export"]')).toBeNull();
   });
 
+  it("可以修改合同金额（变更增额后同步）", async () => {
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "修改金额" }));
+
+    const input = await screen.findByLabelText("合同金额");
+    fireEvent.change(input, { target: { value: "1200000" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => {
+      const call = vi
+        .mocked(apiFetch)
+        .mock.calls.find(
+          ([path, init]) => path === "/contract-records/r1" && init?.method === "PATCH",
+        );
+      expect(call).toBeDefined();
+      expect(JSON.parse(String(call?.[1]?.body))).toEqual({ amount: "1200000" });
+    });
+  });
+
+  it("合同金额非法时不提交", async () => {
+    renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "修改金额" }));
+    const input = await screen.findByLabelText("合同金额");
+    fireEvent.change(input, { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    expect(await screen.findByText("合同金额需要是大于 0 的数字")).toBeInTheDocument();
+    expect(
+      vi
+        .mocked(apiFetch)
+        .mock.calls.some(([path, init]) => path === "/contract-records/r1" && init?.method === "PATCH"),
+    ).toBe(false);
+  });
+
   it("hides export ledger button when lacking project:export permission", async () => {
     useAuthStore.getState().setSession("token", {
       id: "u2",
@@ -197,5 +238,24 @@ describe("ContractLifecyclePanel", () => {
     renderPanel();
     await screen.findByText("某政务云运维合同");
     expect(screen.queryByRole("button", { name: "导出台账（xlsx）" })).toBeNull();
+  });
+
+  it("履约流水表保留最小表宽与短列不换行", async () => {
+    renderPanel();
+    await screen.findByText("某政务云运维合同");
+    fireEvent.click(screen.getByRole("button", { name: /^履约/ }));
+
+    const table = (await screen.findByText("首期开票")).closest("table") as HTMLTableElement;
+    expect(table).toHaveClass("min-w-[520px]");
+    expect(table.parentElement).toHaveClass("overflow-x-auto");
+    for (const header of within(table).getAllByRole("columnheader")) {
+      expect(header).toHaveClass("whitespace-nowrap");
+    }
+    const cells = within(within(table).getAllByRole("row")[1]).getAllByRole("cell");
+    expect(cells[0]).toHaveClass("whitespace-nowrap"); // 类型
+    expect(cells[1]).toHaveClass("whitespace-nowrap"); // 金额
+    expect(cells[2]).toHaveClass("whitespace-nowrap"); // 发生日
+    expect(cells[3]).not.toHaveClass("whitespace-nowrap"); // 备注可换行
+    expect(cells[4]).toHaveClass("whitespace-nowrap"); // 凭证
   });
 });

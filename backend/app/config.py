@@ -104,6 +104,8 @@ class Settings(BaseSettings):
     # 生成/评标任务回收阈值：进程内同步执行、无心跳，只能按创建时间判超时；
     # 调大前先确认 LLM 长文生成的最长耗时，避免把正常任务误判 failed。
     AI_RUN_STALE_MINUTES: int = Field(default=30, ge=1, le=1440)
+    # 数据同步通常几秒到几十秒；用 AI 的 30 分钟阈值会让卡住的同步白占一个「进行中」。
+    SYNC_RUN_STALE_MINUTES: int = Field(default=15, ge=1, le=1440)
     PAID_CALL_DAILY_LIMIT: int = Field(default=1000, ge=0, le=1_000_000)
     PAID_CALL_MONTHLY_LIMIT: int = Field(default=20000, ge=0, le=10_000_000)
     INTEL_WATCHLIST_ENABLED: bool = True

@@ -9,7 +9,10 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import NotFoundError
+from app.core.errors import NotFoundError, QuotaExceededError
+from app.modules.assets.models import Company
+from app.modules.assets.repository import CompanyRepository
+from app.modules.costs.metering import count_words, record_ai_usage
 from app.modules.costs.service import query_hash, record_gateway_call
 from app.modules.generation.llm_client import LLMClient
 from app.modules.opportunities.models import AwardRecord, Opportunity
@@ -28,20 +31,30 @@ from app.modules.pricing.engine import (
     price_band_payload,
     template_narrative,
 )
-from app.modules.pricing.models import PriceStrategy
+from app.modules.pricing.models import PriceQuote, PriceStrategy
 from app.modules.pricing.price_band import DISCLAIMER, PriceBand, build_price_band, in_scope
 from app.modules.pricing.repository import (
+    PriceQuoteRepository,
     PriceStrategyRepository,
     PricingAwardRepository,
     PricingBidDecisionRunRepository,
     PricingBidResultRepository,
+    PricingCommitmentRepository,
+    PricingConstraintRepository,
     PricingOpportunityRepository,
     PricingProjectRepository,
     PricingSettingRepository,
 )
 from app.modules.pricing.schemas import PricingStrategyRequest
-from app.modules.projects.models import BidDecisionRun, BidProject, BidResult
-from app.modules.projects.service import get_latest_constraint, get_project
+from app.modules.projects.models import (
+    BidCommitment,
+    BidDecisionRun,
+    BidProject,
+    BidResult,
+    TenderConstraint,
+)
+from app.modules.projects.service import ensure_project_mutable, get_latest_constraint, get_project
+from app.modules.quota.policy import enforce_ai_piece_limit, enforce_ai_word_limit
 from app.modules.system.models import TenantSetting
 
 PRICING_COST_MODEL_KEY = "pricing_cost_model"
@@ -109,6 +122,20 @@ async def load_target_margins(
     return parsed, f"tenant-setting:{TARGET_MARGINS_KEY}", None
 
 
+def _budget_from_payload(payload: dict[str, Any] | None) -> Decimal | None:
+    if not isinstance(payload, dict):
+        return None
+    budget = payload.get("budget")
+    amount = (
+        decimal_or_none(budget.get("amount"))
+        if isinstance(budget, dict)
+        else decimal_or_none(budget)
+    )
+    if amount is None:
+        amount = decimal_or_none(payload.get("budget_amount"))
+    return amount if amount is not None and amount > 0 else None
+
+
 async def resolve_budget(
     session: AsyncSession,
     tenant_id: UUID,
@@ -118,16 +145,8 @@ async def resolve_budget(
     if override is not None:
         return override, "input"
     constraint = await get_latest_constraint(session, tenant_id, project_id)
-    payload = constraint.payload if constraint is not None and isinstance(constraint.payload, dict) else {}
-    budget = payload.get("budget")
-    amount = None
-    if isinstance(budget, dict):
-        amount = decimal_or_none(budget.get("amount"))
-    elif budget is not None:
-        amount = decimal_or_none(budget)
-    if amount is None:
-        amount = decimal_or_none(payload.get("budget_amount"))
-    if amount is not None and amount > 0:
+    amount = _budget_from_payload(constraint.payload if constraint is not None else None)
+    if amount is not None:
         return amount, "tender-constraint"
     return None, "missing"
 
@@ -140,19 +159,31 @@ async def resolve_industry(
 ) -> tuple[list[str], str]:
     if override and override.strip():
         return [override.strip()], "input"
-    if project.opportunity_id is None:
-        return [], "missing"
-    opportunity = (
-        await session.execute(
-            PricingOpportunityRepository(session, tenant_id)
-            .scoped(select(Opportunity))
-            .where(Opportunity.id == project.opportunity_id)
-        )
-    ).scalar_one_or_none()
-    if opportunity is None:
-        return [], "missing"
-    industries = [str(value).strip() for value in (opportunity.industry or []) if str(value).strip()]
-    return industries, "opportunity" if industries else "missing"
+    if project.opportunity_id is not None:
+        opportunity = (
+            await session.execute(
+                PricingOpportunityRepository(session, tenant_id)
+                .scoped(select(Opportunity))
+                .where(Opportunity.id == project.opportunity_id)
+            )
+        ).scalar_one_or_none()
+        if opportunity is not None:
+            industries = [
+                str(value).strip() for value in (opportunity.industry or []) if str(value).strip()
+            ]
+            if industries:
+                return industries, "opportunity"
+    if project.company_id is not None:
+        company = (
+            await session.execute(
+                CompanyRepository(session, tenant_id)
+                .scoped(select(Company))
+                .where(Company.id == project.company_id)
+            )
+        ).scalar_one_or_none()
+        if company is not None and company.industry and company.industry.strip():
+            return [company.industry.strip()], "company"
+    return [], "missing"
 
 
 def _latest_quote_from_runs(runs: list[BidDecisionRun]) -> Decimal | None:
@@ -231,21 +262,114 @@ async def collect_price_history(
         )
         opportunities = {row.id: row for row in opportunity_rows}
 
+    constraints_by_project: dict[UUID, TenderConstraint] = {}
+    strategies_by_project: dict[UUID, PriceStrategy] = {}
+    companies_by_id: dict[UUID, Company] = {}
+    scoped_project_ids = set(projects.keys())
+    if scoped_project_ids:
+        constraint_rows = list(
+            (
+                await session.execute(
+                    PricingConstraintRepository(session, tenant_id)
+                    .scoped(select(TenderConstraint))
+                    .where(TenderConstraint.project_id.in_(scoped_project_ids))
+                    .order_by(TenderConstraint.project_id, TenderConstraint.version.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for row in constraint_rows:
+            constraints_by_project.setdefault(row.project_id, row)
+
+        strategy_rows = list(
+            (
+                await session.execute(
+                    PriceStrategyRepository(session, tenant_id)
+                    .scoped(select(PriceStrategy))
+                    .where(PriceStrategy.project_id.in_(scoped_project_ids))
+                    .order_by(PriceStrategy.project_id, PriceStrategy.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for row in strategy_rows:
+            strategies_by_project.setdefault(row.project_id, row)
+
+        company_ids = {row.company_id for row in projects.values() if row.company_id}
+        if company_ids:
+            company_rows = list(
+                (
+                    await session.execute(
+                        CompanyRepository(session, tenant_id)
+                        .scoped(select(Company))
+                        .where(Company.id.in_(company_ids))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            companies_by_id = {row.id: row for row in company_rows}
+
+    def _sample_scope_meta(project_row: BidProject) -> tuple[Decimal | None, list[str], Opportunity | None]:
+        opportunity = (
+            opportunities.get(project_row.opportunity_id)
+            if project_row.opportunity_id
+            else None
+        )
+        strategy = strategies_by_project.get(project_row.id)
+        strategy_inputs = (
+            strategy.inputs_json
+            if strategy is not None and isinstance(strategy.inputs_json, dict)
+            else {}
+        )
+        sample_budget = (
+            opportunity.budget_amount
+            if opportunity is not None
+            and opportunity.budget_amount is not None
+            and opportunity.budget_amount > 0
+            else None
+        )
+        if sample_budget is None:
+            constraint = constraints_by_project.get(project_row.id)
+            sample_budget = _budget_from_payload(
+                constraint.payload if constraint is not None else None
+            )
+        if sample_budget is None:
+            candidate_budget = decimal_or_none(strategy_inputs.get("budget_amount"))
+            if candidate_budget is not None and candidate_budget > 0:
+                sample_budget = candidate_budget
+
+        sample_industries = (
+            [str(v).strip() for v in (opportunity.industry or []) if str(v).strip()]
+            if opportunity is not None
+            else []
+        )
+        if not sample_industries:
+            raw_ind = strategy_inputs.get("industry")
+            if isinstance(raw_ind, str) and raw_ind.strip():
+                sample_industries = [raw_ind.strip()]
+        if not sample_industries and project_row.company_id is not None:
+            company = companies_by_id.get(project_row.company_id)
+            if company is not None and company.industry and company.industry.strip():
+                sample_industries = [company.industry.strip()]
+        return sample_budget, sample_industries, opportunity
+
     def _sample_key(project_row: BidProject, opportunity: Opportunity | None) -> str:
         return f"opp:{opportunity.id}" if opportunity is not None else f"project:{project_row.id}"
 
     seen_samples: set[str] = set()
     decided_projects: set[UUID] = set()
     loss_projects: list[UUID] = []
+    budget_by_project: dict[UUID, Decimal] = {}
     for result in results:
         if result.project_id == project.id:
             continue
         project_row = projects.get(result.project_id)
         if project_row is None:
             continue
-        opportunity = opportunities.get(project_row.opportunity_id) if project_row.opportunity_id else None
-        sample_budget = opportunity.budget_amount if opportunity is not None else None
-        sample_industries = list(opportunity.industry or []) if opportunity is not None else []
+        sample_budget, sample_industries, opportunity = _sample_scope_meta(project_row)
         if not in_scope(
             target_industries=target_industries,
             sample_industries=sample_industries,
@@ -253,6 +377,8 @@ async def collect_price_history(
             sample_budget=sample_budget,
         ):
             continue
+        assert sample_budget is not None
+        budget_by_project[project_row.id] = sample_budget
         if result.outcome in {"won", "lost"} and result.project_id not in decided_projects:
             decided_projects.add(result.project_id)
             history.decided_outcomes.append(result.outcome)
@@ -269,6 +395,47 @@ async def collect_price_history(
             loss_projects.append(result.project_id)
 
     if loss_projects:
+        quote_rows = list(
+            (
+                await session.execute(
+                    PriceQuoteRepository(session, tenant_id)
+                    .scoped(select(PriceQuote))
+                    .where(PriceQuote.project_id.in_(loss_projects))
+                    .order_by(PriceQuote.project_id, PriceQuote.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        quote_by_project: dict[UUID, Decimal] = {}
+        for q_row in quote_rows:
+            if q_row.project_id not in quote_by_project and q_row.total_amount > 0:
+                quote_by_project[q_row.project_id] = q_row.total_amount
+
+        commitment_rows = list(
+            (
+                await session.execute(
+                    PricingCommitmentRepository(session, tenant_id)
+                    .scoped(select(BidCommitment))
+                    .where(
+                        BidCommitment.project_id.in_(loss_projects),
+                        BidCommitment.kind == "price",
+                    )
+                    .order_by(BidCommitment.project_id, BidCommitment.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        commitment_by_project: dict[UUID, Decimal] = {}
+        for c_row in commitment_rows:
+            if (
+                c_row.project_id not in commitment_by_project
+                and c_row.value_amount is not None
+                and c_row.value_amount > 0
+            ):
+                commitment_by_project[c_row.project_id] = c_row.value_amount
+
         runs = list(
             (
                 await session.execute(
@@ -284,13 +451,13 @@ async def collect_price_history(
         for run in runs:
             runs_by_project.setdefault(run.project_id, []).append(run)
         for project_id in loss_projects:
-            project_row = projects.get(project_id)
-            if project_row is None or project_row.opportunity_id is None:
-                continue
-            opportunity = opportunities.get(project_row.opportunity_id)
-            budget = opportunity.budget_amount if opportunity is not None else None
-            quote = _latest_quote_from_runs(runs_by_project.get(project_id, []))
-            if budget and quote is not None:
+            budget = budget_by_project.get(project_id)
+            quote = (
+                quote_by_project.get(project_id)
+                or commitment_by_project.get(project_id)
+                or _latest_quote_from_runs(runs_by_project.get(project_id, []))
+            )
+            if budget and quote is not None and budget > 0:
                 history.price_loss_ratios.append(quote / budget)
 
     awards = list(
@@ -408,8 +575,18 @@ async def _build_narrative(
     llm_client: LLMClient | None,
 ) -> tuple[str, str]:
     template = template_narrative(payload)
+    # 数据不足时叙述只能复述缺项，模板已完整覆盖；再调 LLM 只产生费用与重复信息。
+    if payload.get("status") != "ok":
+        return template, "template"
     if llm_client is None or not llm_client.configured():
         return template, "template"
+    try:
+        if hasattr(session, "execute"):
+            await enforce_ai_piece_limit(session, tenant_id, amount=1)
+            await enforce_ai_word_limit(session, tenant_id, amount=0)
+    except QuotaExceededError:
+        # 报价测算本身是确定性算力；叙述超限时安全退回模板，不花钱也不阻断报价。
+        return template, "template_quota_exceeded"
     try:
         text = await llm_client.complete(
             system=(
@@ -435,6 +612,18 @@ async def _build_narrative(
                 resource_id=str(project_id),
                 created_by=user_id,
             )
+            if hasattr(session, "add"):
+                await record_ai_usage(
+                    session,
+                    tenant_id=tenant_id,
+                    project_id=project_id,
+                    operation="pricing_narrative",
+                    status="ok",
+                    piece_count=1,
+                    word_count=count_words(text.strip()),
+                    model=getattr(llm_client, "model", None),
+                    created_by=user_id,
+                )
         except Exception:
             # 生成成功但计费台账未落库时，不把未计费的 LLM 文本作为正式策略输出。
             await session.rollback()
@@ -473,6 +662,7 @@ async def generate_strategy(
     llm_client: LLMClient | None = None,
 ) -> PriceStrategy:
     project = await get_project(session, tenant_id, project_id)
+    ensure_project_mutable(project, "测算报价策略")
     inputs = body.inputs
     budget, budget_source = await resolve_budget(
         session, tenant_id, project_id, inputs.budget_amount
@@ -560,8 +750,61 @@ async def generate_strategy(
     return row
 
 
-def serialize_strategy(row: PriceStrategy) -> dict[str, Any]:
+def serialize_strategy(
+    row: PriceStrategy, *, include_sensitive: bool = True
+) -> dict[str, Any]:
     result = dict(row.result_json or {})
+    if not include_sensitive:
+        cost = result.get("cost")
+        if isinstance(cost, dict):
+            result["cost"] = {
+                **cost,
+                "quote_amount": None,
+                "labor_cost": None,
+                "other_direct_cost": None,
+                "direct_cost": None,
+                "indirect_cost": None,
+                "tax_cost": None,
+                "total_cost": None,
+                "net_profit": None,
+                "net_margin": None,
+                "direct_cost_ratio": None,
+                "direct_rate_variance": None,
+                "note": "需项目审批权限查看成本与毛利底线",
+            }
+        tiers = result.get("tiers")
+        if isinstance(tiers, list):
+            result["tiers"] = [
+                {
+                    **tier,
+                    "price": None,
+                    "market_anchor_price": None,
+                    "cost_plus_price": None,
+                    "cost_floor_price": None,
+                    "target_margin": None,
+                    "net_margin": None,
+                    "clamp_notes": [],
+                    "risks": [],
+                    "reason": "需项目审批权限查看建议报价与利润率",
+                }
+                for tier in tiers
+                if isinstance(tier, dict)
+            ]
+        assumptions = result.get("assumptions")
+        if isinstance(assumptions, dict):
+            result["assumptions"] = {
+                **assumptions,
+                "target_margins": {},
+                "note": "需项目审批权限查看目标利润率档位",
+            }
+        result["candidate"] = None
+        result["sensitivity"] = None
+        result["narrative"] = {
+            "text": "需项目审批权限查看报价策略明细。",
+            "source": "redacted",
+            "disclaimer": result.get("disclaimer", DISCLAIMER),
+        }
+        result["redacted"] = True
     result.update(
         {
             "id": str(row.id),
@@ -569,7 +812,7 @@ def serialize_strategy(row: PriceStrategy) -> dict[str, Any]:
             "engine_version": row.engine_version,
             "created_by": str(row.created_by) if row.created_by else None,
             "created_at": row.created_at.isoformat() if row.created_at else None,
-            "inputs": row.inputs_json or {},
+            "inputs": (row.inputs_json or {}) if include_sensitive else None,
         }
     )
     return result

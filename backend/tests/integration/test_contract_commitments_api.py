@@ -102,3 +102,105 @@ async def test_contract_compare_against_bid_commitments() -> None:
             assert "commitment_price_mismatch" not in zero_rule_ids
     finally:
         await cleanup_tenants([tenant_id])
+
+
+@pytest.mark.integration
+async def test_commitment_snapshot_source_isolation_and_quote_precedence() -> None:
+    """价格与工期/质保来源必须独立标记，且报价优先序遵循 quote > decision-card > section。"""
+    tenant_id, _, email = await seed_tenant_user("commitment-sources")
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = await login(client, email)
+            project = await client.post(
+                "/api/v1/projects", json={"name": "承诺来源隔离项目"}, headers=headers
+            )
+            project_id = project.json()["id"]
+            uploaded = await client.post(
+                f"/api/v1/projects/{project_id}/documents",
+                files={"file": ("tender.txt", TENDER.encode(), "text/plain")},
+                headers=headers,
+            )
+            assert uploaded.status_code == 200, uploaded.text
+
+            outline = await client.post(
+                f"/api/v1/projects/{project_id}/outline", headers=headers
+            )
+            assert outline.status_code == 200, outline.text
+            sec_id = outline.json()[0]["id"]
+            patched = await client.patch(
+                f"/api/v1/sections/{sec_id}",
+                json={
+                    "content_json": [
+                        {"type": "paragraph", "text": "本项目承诺工期：120 天，质保期：2 年。"}
+                    ]
+                },
+                headers=headers,
+            )
+            assert patched.status_code == 200, patched.text
+
+            card = await client.post(
+                f"/api/v1/projects/{project_id}/decision-card",
+                json={"inputs": {"quote_amount": "980000", "estimated_cost": "700000"}},
+                headers=headers,
+            )
+            assert card.status_code == 200, card.text
+
+            snap_dc = await client.post(
+                f"/api/v1/projects/{project_id}/commitments/snapshot",
+                json={},
+                headers=headers,
+            )
+            assert snap_dc.status_code == 200, snap_dc.text
+            by_kind = {row["kind"]: row for row in snap_dc.json()}
+            assert by_kind["price"]["source"] == "decision-card"
+            assert float(by_kind["price"]["value_amount"]) == 980000.0
+            assert by_kind["schedule"]["source"] == "section"
+            assert by_kind["schedule"]["value_days"] == 120
+            assert by_kind["warranty"]["source"] == "section"
+            assert by_kind["warranty"]["value_days"] == 730
+
+            # 再生成真实报价单，价款优先从报价单取值且标记为 "quote"，但不污染工期/质保来源
+            await client.put(
+                "/api/v1/system/pricing-settings",
+                json={
+                    "cost_model": {
+                        "direct_rate": "0.55",
+                        "indirect_rate": "0.10",
+                        "tax_rate": "0.06",
+                        "labor_rates": {"工程师": "1000"},
+                    }
+                },
+                headers=headers,
+            )
+            strat = await client.post(
+                f"/api/v1/projects/{project_id}/pricing/strategy",
+                json={
+                    "inputs": {
+                        "quote_amount": "850000",
+                        "other_direct_cost": "10000",
+                        "labor_items": [{"role": "工程师", "days": "20"}],
+                        "include_narrative": False,
+                    }
+                },
+                headers=headers,
+            )
+            assert strat.status_code == 200, strat.text
+            quote_res = await client.post(
+                f"/api/v1/projects/{project_id}/pricing/quote", json={}, headers=headers
+            )
+            assert quote_res.status_code == 200, quote_res.text
+            expected_quote = float(quote_res.json()["total_amount"])
+
+            snap_quote = await client.post(
+                f"/api/v1/projects/{project_id}/commitments/snapshot",
+                json={},
+                headers=headers,
+            )
+            assert snap_quote.status_code == 200, snap_quote.text
+            by_kind_after = {row["kind"]: row for row in snap_quote.json()}
+            assert by_kind_after["price"]["source"] == "quote"
+            assert float(by_kind_after["price"]["value_amount"]) == expected_quote
+            assert by_kind_after["schedule"]["source"] == "section"
+            assert by_kind_after["warranty"]["source"] == "section"
+    finally:
+        await cleanup_tenants([tenant_id])

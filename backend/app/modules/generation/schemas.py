@@ -63,3 +63,5 @@ class GenerateResponse(BaseModel):
 class ExportRequest(BaseModel):
     dark_bid: bool = False
     acknowledge_unresolved: bool = False
+    # 部分章节未审批时，默认 409 并列出未审批章节；显式置 True 才允许只导出已审批章节。
+    allow_partial: bool = False

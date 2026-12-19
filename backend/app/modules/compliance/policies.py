@@ -78,7 +78,17 @@ async def list_policy_rows(session: AsyncSession, tenant_id: UUID) -> list[dict[
                     else rule.threshold
                 ),
                 "enabled": policy.enabled if policy else True,
-                "overridden": policy is not None,
+                # 「已定制」= 与默认行为确实不同，而不是「存在一条策略记录」：
+                # 复位会把 enabled 设回 True、severity_override 置空，但记录仍留在库里，
+                # 若按 policy is not None 判断，复位后永远显示「已定制」。
+                "overridden": bool(
+                    policy
+                    and (
+                        not policy.enabled
+                        or policy.severity_override is not None
+                        or policy.threshold_override is not None
+                    )
+                ),
             }
         )
     return rows

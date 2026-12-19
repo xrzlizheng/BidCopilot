@@ -46,6 +46,26 @@ def _event_payload(event: AuditEvent) -> dict[str, Any]:
     }
 
 
+def summarize_missing_ranges(
+    ranges: Sequence[tuple[int, int]], *, preview_limit: int = 100
+) -> dict[str, Any]:
+    """把缺失序号区间转成 API/审计事件可用的紧凑报告。"""
+    preview: list[int] = []
+    for start, end in ranges:
+        for seq in range(start, end + 1):
+            if len(preview) >= preview_limit:
+                break
+            preview.append(seq)
+        if len(preview) >= preview_limit:
+            break
+    missing_count = sum(end - start + 1 for start, end in ranges)
+    return {
+        "missing_seq_ranges": [list(item) for item in ranges],
+        "missing_seqs": preview,
+        "missing_seqs_truncated": missing_count > len(preview),
+    }
+
+
 def recompute_chain(
     events: Sequence[Mapping[str, Any]], key: str
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -57,20 +77,21 @@ def recompute_chain(
     - updates：自第一个 `prev_hash != previous or hash != expected` 断点起，
       逐条按序重算后实际需要改写的行 [{seq, prev_hash, hash}]；scheme 跟随
       该行 stored hash 的 "v2:" 前缀（v1 保持 v1，v2 保持 v2）。
-    - report：{event_count, first_bad_seq, missing_seqs, repaired_count}；
-      missing_seqs 列出相邻 seq 间隙中缺失的全部 seq 号（间隙本身不构成断点）；
+    - report：{event_count, first_bad_seq, missing_seq_ranges, missing_seqs,
+      missing_seqs_truncated, repaired_count}；缺失序号按连续区间压缩，
+      missing_seqs 仅保留前 100 个预览（间隙本身不构成断点）；
       repaired_count 为实际改写行数。无断点时 first_bad_seq=None、updates 为空，
       重复调用幂等。
     """
     previous_hash = ""
     previous_seq: int | None = None
     first_bad_seq: int | None = None
-    missing_seqs: list[int] = []
+    missing_ranges: list[tuple[int, int]] = []
     updates: list[dict[str, Any]] = []
     for event in events:
         seq = int(event["seq"])
-        if previous_seq is not None:
-            missing_seqs.extend(range(previous_seq + 1, seq))
+        if previous_seq is not None and seq > previous_seq + 1:
+            missing_ranges.append((previous_seq + 1, seq - 1))
         expected = _expected_hash(previous_hash, event["payload"], event["hash"], key)
         if first_bad_seq is None and (
             event["prev_hash"] != previous_hash or event["hash"] != expected
@@ -86,7 +107,7 @@ def recompute_chain(
     report = {
         "event_count": len(events),
         "first_bad_seq": first_bad_seq,
-        "missing_seqs": missing_seqs,
+        **summarize_missing_ranges(missing_ranges),
         "repaired_count": len(updates),
     }
     return updates, report
@@ -148,7 +169,9 @@ class AuditService:
         await self.session.flush()
         return event
 
-    async def verify_chain(self, tenant_id: UUID) -> bool:
+    async def verify_chain_details(
+        self, tenant_id: UUID
+    ) -> tuple[bool, int | None, list[tuple[int, int]]]:
         events = await self.session.stream_scalars(
             select(AuditEvent)
             .where(AuditEvent.tenant_id == tenant_id)
@@ -157,12 +180,21 @@ class AuditService:
         )
         key = get_settings().JWT_SECRET_KEY
         previous_hash = ""
+        previous_seq: int | None = None
+        missing_ranges: list[tuple[int, int]] = []
         async for event in events:
+            if previous_seq is not None and event.seq > previous_seq + 1:
+                missing_ranges.append((previous_seq + 1, event.seq - 1))
             expected = _expected_hash(previous_hash, _event_payload(event), event.hash, key)
             if event.prev_hash != previous_hash or event.hash != expected:
-                return False
+                return False, event.seq, missing_ranges
             previous_hash = event.hash
-        return True
+            previous_seq = event.seq
+        return True, None, missing_ranges
+
+    async def verify_chain(self, tenant_id: UUID) -> bool:
+        valid, _, _ = await self.verify_chain_details(tenant_id)
+        return valid
 
     async def repair_chain(self, tenant_id: UUID, *, dry_run: bool = False) -> dict[str, Any]:
         """受控修复：从该租户第一个不一致事件起按序重算 prev_hash/hash，使链自洽。
@@ -203,7 +235,9 @@ class AuditService:
             "tenant_id": str(tenant_id),
             "event_count": report["event_count"],
             "first_bad_seq": report["first_bad_seq"],
+            "missing_seq_ranges": report["missing_seq_ranges"],
             "missing_seqs": report["missing_seqs"],
+            "missing_seqs_truncated": report["missing_seqs_truncated"],
             "repaired_count": report["repaired_count"],
             "dry_run": dry_run,
         }
@@ -224,7 +258,9 @@ class AuditService:
             data={
                 "from_seq": report["first_bad_seq"],
                 "to_seq": events[-1].seq,
+                "missing_seq_ranges": report["missing_seq_ranges"],
                 "missing_seqs": report["missing_seqs"],
+                "missing_seqs_truncated": report["missing_seqs_truncated"],
                 "repaired_count": report["repaired_count"],
                 "reason": "pruned audit rows broke prev_hash links",
             },

@@ -99,6 +99,7 @@ class CoverageResponse(BaseModel):
 
 
 class OpportunityDetail(OpportunityListItem):
+    linked_project_id: UUID | None = None
     content_html: str | None
     content_text: str | None
     content_fetched_at: datetime | None
@@ -192,6 +193,8 @@ class OpportunitySubscriptionResponse(BaseModel):
     last_run_at: datetime | None
     last_sync_run_id: UUID | None
     created_at: datetime
+    # 上游限流退避中时给出预计恢复时间，供界面解释「为什么没按间隔跑」。
+    backoff_until: datetime | None = None
 
 
 class QualificationGapResponse(BaseModel):

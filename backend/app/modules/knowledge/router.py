@@ -57,9 +57,14 @@ from app.modules.knowledge.service import (
     update_pack,
     workspace,
 )
-from app.modules.knowledge.template_autogen import generate_template_draft
+from app.modules.knowledge.template_autogen import (
+    generate_template_draft,
+    template_draft_readiness,
+)
 from app.modules.projects.models import BidProject, ScoringItem
 from app.modules.projects.schemas import ProjectResponse
+from app.modules.tender.deps import get_ocr_provider
+from app.modules.tender.ocr import OcrProvider
 
 router = APIRouter(prefix="/api/v1", tags=["knowledge"])
 
@@ -139,7 +144,7 @@ async def post_knowledge_base(
     org_unit_id = None
     if body.scope == "tenant":
         if not AuthzService.can_capability(user, "knowledge:manage").allow:
-            raise ForbiddenError("missing permission: knowledge:manage")
+            raise ForbiddenError("缺少权限：knowledge:manage")
         visibility: str = body.visibility
         owner_id = None
     elif body.scope == "org_unit":
@@ -149,7 +154,7 @@ async def post_knowledge_base(
             AuthzService.can_capability(user, "org:manage").allow
             or body.org_unit_id in user.managed_org_unit_ids
         ):
-            raise ForbiddenError("missing permission: department manage")
+            raise ForbiddenError("缺少权限：department manage")
         visibility = "team"
         owner_id = None
         org_unit_id = body.org_unit_id
@@ -271,6 +276,20 @@ async def get_kb_acl(
     row = await _load_kb(session, user.tenant_id, kb_id)
     await _require_kb_manage(session, user, row)
     return await list_acl(session, user.tenant_id, "knowledge_base", kb_id)
+
+
+@router.get("/knowledge/bases/{kb_id}/template-draft/readiness")
+async def get_kb_template_draft_readiness(
+    kb_id: UUID,
+    user: CurrentUser = Depends(require_permission("template:write")),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, int]:
+    """生成结构模板草稿的前置条件现状（可参与文档数 / 门槛）。
+
+    判定口径与 `generate_template_draft` 共用同一份实现，
+    避免前端另写一套条件后与后端漂移。
+    """
+    return await template_draft_readiness(session, user, kb_id)
 
 
 @router.post("/knowledge/bases/{kb_id}/template-draft", response_model=KnowledgePackResponse, status_code=201)
@@ -565,6 +584,7 @@ async def upload_knowledge_document(
     kb_id: UUID | None = Form(default=None),
     user: CurrentUser = Depends(require_permission_or_org("knowledge:write")),
     session: AsyncSession = Depends(get_session),
+    ocr_provider: OcrProvider | None = Depends(get_ocr_provider),
 ) -> dict:
     content = await _read_upload(file, kb.MAX_DOCUMENT_BYTES)
     kb_row = (
@@ -589,6 +609,7 @@ async def upload_knowledge_document(
         filename=file.filename or "document",
         content_type=file.content_type,
         content=content,
+        ocr_provider=ocr_provider,
     )
     await _audit(
         session,

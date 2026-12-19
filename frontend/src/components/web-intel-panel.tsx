@@ -13,6 +13,12 @@ type AiStatus = {
   web_search: { configured: boolean; provider: string; host: string | null };
 };
 
+const SEARCH_STATUS_LABELS: Record<string, string> = {
+  ok: "成功",
+  empty: "无结果",
+  error: "失败",
+};
+
 export function WebIntelPanel() {
   const [query, setQuery] = useState("");
   const [count, setCount] = useState("5");
@@ -85,7 +91,13 @@ export function WebIntelPanel() {
           <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 px-5 py-4">
             <h2 className="text-sm font-semibold">{search.data.query}</h2>
             <Badge tone="blue">{search.data.provider}</Badge>
-            <Badge tone={search.data.status === "ok" ? "green" : "amber"}>{search.data.status}</Badge>
+            <span title={search.data.status}>
+              <Badge
+                tone={search.data.status === "ok" ? "green" : search.data.status === "empty" ? "amber" : "rose"}
+              >
+                {SEARCH_STATUS_LABELS[search.data.status] ?? search.data.status}
+              </Badge>
+            </span>
             <span className="ml-auto text-xs text-slate-400">
               {search.data.results.length} 条 · 已计费 {search.data.charged ? "是" : "否"}
             </span>

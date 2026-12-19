@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -79,5 +79,33 @@ describe("IntelWatchlistPanel", () => {
     await screen.findByText("示例采购人");
     expect(screen.getByRole("button", { name: /监控当前主体/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /立即检查/ })).toBeInTheDocument();
+  });
+
+  it("shows risk and check result in Chinese", async () => {
+    useAuthStore.getState().setSession("token", {
+      id: "u1",
+      tenant_id: "t1",
+      email: "admin@example.com",
+      display_name: "管理员",
+      roles: ["tenant_admin"],
+      permissions: ["asset:*"],
+      tenant_name: "测试企业",
+    });
+    vi.mocked(apiFetch).mockImplementation(async (path: string, init: RequestInit = {}) => {
+      if (path === "/company-intel/watchlist") {
+        return [{ ...WATCH_ITEM, last_digest: { _risk: "red" } }];
+      }
+      if (path === "/company-intel/watchlist/w1/run" && init.method === "POST") {
+        return { status: "ok" };
+      }
+      throw new Error(`unexpected path: ${path}`);
+    });
+
+    renderPanel();
+    expect(await screen.findByText(/风险 高风险/)).toBeInTheDocument();
+    expect(screen.queryByText(/风险 red/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /立即检查/ }));
+    await waitFor(() => expect(screen.getByText(/检查完成：成功/)).toBeInTheDocument());
+    expect(screen.queryByText(/检查完成：ok/)).toBeNull();
   });
 });

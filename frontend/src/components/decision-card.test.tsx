@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { apiFetch } from "@/lib/api";
@@ -82,11 +82,11 @@ function evidence(overrides: Partial<DecisionEvidence> = {}): DecisionEvidence {
   };
 }
 
-function renderPanel() {
+function renderPanel(deadline?: string | null) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <DecisionCardPanel projectId="p1" />
+      <DecisionCardPanel projectId="p1" bidDeadline={deadline} />
     </QueryClientProvider>,
   );
 }
@@ -100,6 +100,17 @@ describe("DecisionCardPanel 决策证据链", () => {
     cleanup();
   });
 
+  it("补遗改期后不再把旧卡片和审批操作当作本次有效结论", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) =>
+      path.endsWith("/decision-evidence") ? evidence() : {
+        ...CARD, profile_snapshot: { bid_deadline: "2099-02-09T00:00:00Z" },
+      },
+    );
+    renderPanel("2099-02-08T00:00:00Z");
+    expect(await screen.findByText(/原决策卡已失效/)).toBeTruthy();
+    expect(screen.queryByText("第 2 次")).toBeNull();
+  });
+
   it("展示证据链、数据来源与样本不足提示", async () => {
     vi.mocked(apiFetch).mockImplementation(async (path: string) => {
       if (path.endsWith("/decision-evidence")) return evidence();
@@ -111,8 +122,8 @@ describe("DecisionCardPanel 决策证据链", () => {
     // 可计分项
     expect(screen.getByText("采购人历史中标")).toBeTruthy();
     expect(screen.getAllByText("已计分").length).toBeGreaterThan(0);
-    // 来源表名透出，便于回溯
-    expect(screen.getByText("award_records")).toBeTruthy();
+    // 来源中文可读，同时保留原始表名便于回溯
+    expect(screen.getByText("历史中标记录（award_records）")).toBeTruthy();
     // 指标中文化与金额不被吞掉
     expect(screen.getByText(/中位数/)).toBeTruthy();
     expect(screen.getByText("975000.00")).toBeTruthy();
@@ -134,7 +145,46 @@ describe("DecisionCardPanel 决策证据链", () => {
     renderPanel();
 
     expect(await screen.findByText(/采购人名称只做到模糊匹配/)).toBeTruthy();
-    expect(screen.getByText("采购人匹配 fuzzy")).toBeTruthy();
+    expect(screen.getByText("采购人匹配 模糊匹配")).toBeTruthy();
+  });
+
+  it("证据来源全部显示中文并保留原始表名", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path.endsWith("/decision-evidence")) {
+        return evidence({
+          items: [
+            {
+              key: "all_sources",
+              label: "全部来源",
+              scored: true,
+              reason: "聚合多来源",
+              sources: [
+                "award_records",
+                "opportunities",
+                "opportunity_buyer_intel",
+                "bid_projects",
+                "tender_constraints",
+              ],
+              scope: {},
+              metrics: {},
+              hint: null,
+              notes: [],
+            },
+          ],
+          missing: [],
+        });
+      }
+      return CARD;
+    });
+    renderPanel();
+
+    expect(await screen.findByText("历史中标记录（award_records）")).toBeTruthy();
+    expect(screen.getByText("商机库（opportunities）")).toBeTruthy();
+    expect(screen.getByText("采购人中标情报（opportunity_buyer_intel）")).toBeTruthy();
+    expect(screen.getByText("投标项目（bid_projects）")).toBeTruthy();
+    expect(screen.getByText("招标约束（tender_constraints）")).toBeTruthy();
+    expect(screen.queryByText("award_records")).toBeNull();
+    expect(screen.queryByText("opportunity_buyer_intel")).toBeNull();
   });
 
   it("证据链接口失败时给出可解释的降级文案，不崩掉决策卡", async () => {
@@ -149,5 +199,85 @@ describe("DecisionCardPanel 决策证据链", () => {
     ).toBeTruthy();
     // 决策卡本身仍然渲染
     expect(screen.getByText("投标决策卡")).toBeTruthy();
+  });
+
+  it("决策状态与人工确认选项显示中文", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path.endsWith("/decision-evidence")) return evidence();
+      return CARD;
+    });
+    renderPanel();
+
+    expect((await screen.findAllByText("有条件投标")).length).toBeGreaterThan(0);
+    expect(screen.getByRole("option", { name: "建议投标" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "有条件投标" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "不建议投标" })).toBeTruthy();
+    expect(screen.queryByText("Conditional Go")).toBeNull();
+  });
+
+  it("人工确认下拉默认跟随已保存决策", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path.endsWith("/decision-evidence")) return evidence();
+      return { ...CARD, status: "Go", computed_status: "Go" };
+    });
+    renderPanel();
+
+    expect(await screen.findByRole("combobox")).toHaveValue("Go");
+  });
+
+  it("数据不足时必须显式选择结论才能确认", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path.endsWith("/decision-evidence")) return evidence();
+      return { ...CARD, status: "insufficient_data", computed_status: "insufficient_data" };
+    });
+    renderPanel();
+
+    const select = await screen.findByRole("combobox");
+    expect(select).toHaveValue("");
+    const confirm = screen.getByRole("button", { name: "确认/覆盖" });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(select, { target: { value: "Conditional Go" } });
+    expect(confirm).not.toBeDisabled();
+  });
+
+  it("人工覆盖计算结论时必须先填写理由", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path.endsWith("/decision-evidence")) return evidence();
+      return CARD;
+    });
+    renderPanel();
+
+    const select = await screen.findByRole("combobox");
+    fireEvent.change(select, { target: { value: "Go" } });
+    const confirm = screen.getByRole("button", { name: "确认/覆盖" });
+    expect(confirm).toBeDisabled();
+    expect(screen.getByText("人工结论与计算结论不同，请填写覆盖理由。")).toBeTruthy();
+
+    fireEvent.change(screen.getByPlaceholderText("人工覆盖理由（与计算状态不同时必填）"), {
+      target: { value: "补充资格材料后建议投标" },
+    });
+    expect(confirm).not.toBeDisabled();
+  });
+
+  it("决策卡维度表保留最小表宽与短列不换行", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path.endsWith("/decision-evidence")) return evidence();
+      return CARD;
+    });
+    renderPanel();
+
+    const table = (await screen.findByText("竞争情报（历史中标/胜率）")).closest(
+      "table",
+    ) as HTMLTableElement;
+    expect(table).toHaveClass("min-w-[520px]");
+    expect(table.parentElement).toHaveClass("overflow-x-auto");
+    for (const header of within(table).getAllByRole("columnheader")) {
+      expect(header).toHaveClass("whitespace-nowrap");
+    }
+    const cells = within(within(table).getAllByRole("row")[1]).getAllByRole("cell");
+    expect(cells[0]).toHaveClass("whitespace-nowrap"); // 维度
+    expect(cells[1]).toHaveClass("whitespace-nowrap"); // 得分
+    expect(cells[2]).toHaveClass("whitespace-nowrap"); // 权重
+    expect(cells[3]).not.toHaveClass("whitespace-nowrap"); // 说明可换行
   });
 });

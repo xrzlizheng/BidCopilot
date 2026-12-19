@@ -17,7 +17,9 @@ import {
   Select,
 } from "@/components/ui";
 import { ApiError, apiFetch } from "@/lib/api";
+import { clearanceLabel, maskStrategyLabel, ownerStatusLabel } from "@/lib/access-labels";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { permissionGroups, permissionLabel } from "@/lib/permission-labels";
 import type {
   AccessRequest,
   FieldPolicy,
@@ -29,6 +31,31 @@ import type {
 
 type FlatOrg = { node: OrgUnitNode; depth: number };
 type AccessTab = "org" | "fields" | "handover";
+
+const ACCESS_REQUEST_STATUS_LABELS: Record<string, string> = {
+  pending: "待审批",
+  approved: "已批准",
+  denied: "已拒绝",
+};
+
+const ACCESS_REQUEST_STATUS_TONES: Record<string, "green" | "amber" | "rose" | "slate"> = {
+  pending: "amber",
+  approved: "green",
+  denied: "rose",
+};
+
+const RESOURCE_TYPE_LABELS: Record<string, string> = {
+  knowledge_base: "知识库",
+  knowledge_pack: "知识模板",
+  knowledge_document: "知识文档",
+  knowledge_image: "知识图片",
+  personal_resource: "个人资源",
+};
+
+const SCOPE_LABELS: Record<string, string> = {
+  tenant: "企业级",
+  org_unit: "部门级",
+};
 
 function flattenOrg(nodes: OrgUnitNode[], depth = 0): FlatOrg[] {
   return nodes.flatMap((node) => [
@@ -64,6 +91,8 @@ export default function AccessGovernancePage() {
 
   const [roleName, setRoleName] = useState("");
   const [rolePermissions, setRolePermissions] = useState("");
+  // 权限选择器默认收起（5 个角色卡片下方空间有限），展开后按中文释义勾选。
+  const [permissionPickerOpen, setPermissionPickerOpen] = useState(false);
   const [roleScopes, setRoleScopes] = useState<string[]>(["tenant"]);
 
   const [policyKind, setPolicyKind] = useState("qualifications");
@@ -211,6 +240,16 @@ export default function AccessGovernancePage() {
     );
   }
 
+  // 已选权限码（以逗号串为唯一真源，选择器与手输框改的是同一份数据）。
+  const selectedPermissionCodes = splitList(rolePermissions);
+  function togglePermissionCode(code: string) {
+    const current = splitList(rolePermissions);
+    const next = current.includes(code)
+      ? current.filter((item) => item !== code)
+      : [...current, code];
+    setRolePermissions(next.join(", "));
+  }
+
   return (
     <>
       <PageHeader
@@ -300,7 +339,9 @@ export default function AccessGovernancePage() {
                   style={{ marginLeft: depth * 16 }}
                 >
                   <span className="font-medium text-slate-700">{node.name}</span>
-                  <span className="ml-2 text-slate-400">{node.kind}</span>
+                  <span className="ml-2 text-slate-400">
+                    {{ department: "部门", team: "团队" }[node.kind] ?? node.kind}
+                  </span>
                 </div>
               ))}
             </div>
@@ -372,13 +413,21 @@ export default function AccessGovernancePage() {
                         {role.is_system ? "系统" : "自定义"}
                       </Badge>
                       {(role.scope_types ?? ["tenant"]).map((scope) => (
-                        <Badge key={scope} tone="cyan">{scope}</Badge>
+                        <Badge key={scope} tone="cyan">
+                          {SCOPE_LABELS[scope] ?? scope}
+                        </Badge>
                       ))}
                     </div>
                   </div>
                   <p className="mt-1 text-[11px] text-slate-400">
-                    {role.permissions.slice(0, 8).join(" · ")}
-                    {role.permissions.length > 8 ? " …" : ""}
+                    {/* 显示中文释义，原始权限码放 title：非技术用户可以读懂，技术用户仍能核对。 */}
+                    {role.permissions.slice(0, 8).map((code, index) => (
+                      <span key={code} title={code}>
+                        {index > 0 ? " · " : ""}
+                        {permissionLabel(code)}
+                      </span>
+                    ))}
+                    {role.permissions.length > 8 ? "…" : ""}
                   </p>
                 </div>
               ))}
@@ -390,11 +439,54 @@ export default function AccessGovernancePage() {
               value={roleName}
               onChange={(event) => setRoleName(event.target.value)}
             />
-            <Input
-              placeholder="权限码，逗号分隔，例如 knowledge:read, asset:read"
-              value={rolePermissions}
-              onChange={(event) => setRolePermissions(event.target.value)}
-            />
+            {/* 权限选择器：手输权限码极易拼错，列表里勾选为主，手输只作为高级入口保留。 */}
+            <div className="rounded-xl border border-slate-200 p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs text-slate-500">
+                  权限（已选 {selectedPermissionCodes.length} 项；{selectedPermissionCodes.length > 0
+                    ? selectedPermissionCodes.map(permissionLabel).join("、")
+                    : "尚未选择"}
+                  ）
+                </span>
+                <Button
+                  variant="ghost"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => setPermissionPickerOpen((value) => !value)}
+                >
+                  {permissionPickerOpen ? "收起权限列表" : "选择权限"}
+                </Button>
+              </div>
+              {permissionPickerOpen ? (
+                <div className="mt-2 max-h-60 space-y-2 overflow-y-auto">
+                  {permissionGroups().map((group) => (
+                    <div key={group.label}>
+                      <p className="text-[11px] font-medium text-slate-500">{group.label}</p>
+                      <div className="mt-1 grid gap-1 sm:grid-cols-2">
+                        {group.codes.map((code) => (
+                          <label
+                            key={code}
+                            className="flex items-center gap-1.5 text-xs text-slate-600"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedPermissionCodes.includes(code)}
+                              onChange={() => togglePermissionCode(code)}
+                            />
+                            <span title={code}>{permissionLabel(code)}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+              <Input
+                className="mt-2"
+                placeholder="也可直接输入权限码，逗号分隔，例如 knowledge:read, asset:read"
+                value={rolePermissions}
+                onChange={(event) => setRolePermissions(event.target.value)}
+              />
+            </div>
             <div className="flex flex-wrap gap-3 text-xs text-slate-600">
               {["tenant", "org_unit"].map((scope) => (
                 <label key={scope} className="flex items-center gap-1">
@@ -403,7 +495,7 @@ export default function AccessGovernancePage() {
                     checked={roleScopes.includes(scope)}
                     onChange={() => toggleScope(scope)}
                   />
-                  {scope}
+                  {SCOPE_LABELS[scope] ?? scope}
                 </label>
               ))}
             </div>
@@ -439,10 +531,10 @@ export default function AccessGovernancePage() {
               {(fieldPolicies.data ?? []).map((policy) => (
                 <div key={policy.id} className="rounded-lg border border-slate-200/70 p-3 text-xs">
                   <span className="font-medium text-slate-700">
-                    {policy.resource_type}.{policy.field_name}
+                    {RESOURCE_TYPE_LABELS[policy.resource_type] ?? policy.resource_type}.{policy.field_name}
                   </span>
                   <span className="ml-2 text-slate-400">
-                    ≥ {policy.min_clearance} · {policy.mask_strategy}
+                    ≥ {clearanceLabel(policy.min_clearance)} · {maskStrategyLabel(policy.mask_strategy)}
                   </span>
                 </div>
               ))}
@@ -464,17 +556,17 @@ export default function AccessGovernancePage() {
               value={policyClearance}
               onChange={(event) => setPolicyClearance(event.target.value)}
             >
-              <option value="internal">internal</option>
-              <option value="confidential">confidential</option>
-              <option value="restricted">restricted</option>
+              <option value="internal">{clearanceLabel("internal")}</option>
+              <option value="confidential">{clearanceLabel("confidential")}</option>
+              <option value="restricted">{clearanceLabel("restricted")}</option>
             </Select>
             <Select
               value={policyStrategy}
               onChange={(event) => setPolicyStrategy(event.target.value)}
             >
-              <option value="mask">mask</option>
-              <option value="hide">hide</option>
-              <option value="partial">partial</option>
+              <option value="mask">{maskStrategyLabel("mask")}</option>
+              <option value="hide">{maskStrategyLabel("hide")}</option>
+              <option value="partial">{maskStrategyLabel("partial")}</option>
             </Select>
           </div>
           <Button
@@ -505,9 +597,10 @@ export default function AccessGovernancePage() {
                 <div key={request.id} className="rounded-lg border border-slate-200/70 p-3 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-medium text-slate-700">
-                      {request.resource_type} · {request.status}
+                      {RESOURCE_TYPE_LABELS[request.resource_type] ?? request.resource_type} ·{" "}
+                      {ACCESS_REQUEST_STATUS_LABELS[request.status] ?? request.status}
                     </span>
-                    <Badge tone={request.status === "pending" ? "amber" : "slate"}>
+                    <Badge tone={ACCESS_REQUEST_STATUS_TONES[request.status] ?? "slate"}>
                       {request.requested_minutes} 分钟
                     </Badge>
                   </div>
@@ -577,10 +670,10 @@ export default function AccessGovernancePage() {
                         </Badge>
                         <span className="font-medium text-slate-700">{resource.name}</span>
                         <Badge tone={resource.owner_status === "active" ? "green" : "amber"}>
-                          {resource.owner_status}
+                          {ownerStatusLabel(resource.owner_status)}
                         </Badge>
                         <Badge tone={resource.classification === "internal" ? "slate" : "cyan"}>
-                          {resource.classification}
+                          {clearanceLabel(resource.classification)}
                         </Badge>
                       </div>
                       <p className="mt-1 text-slate-400">

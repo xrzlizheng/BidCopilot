@@ -4,7 +4,6 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
   useMemo,
   useRef,
   useState,
@@ -13,6 +12,7 @@ import {
 import { AlertTriangle } from "lucide-react";
 
 import { Button } from "@/components/ui";
+import { useDialogFocus } from "@/lib/use-dialog-focus";
 
 /**
  * 统一二次确认对话框。
@@ -51,10 +51,16 @@ export function useConfirm(): (options: ConfirmOptions) => Promise<boolean> {
 export function ConfirmProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<ConfirmState>(null);
   const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
 
   const confirm = useCallback(
     (options: ConfirmOptions) =>
       new Promise<boolean>((resolve) => {
+        // Button 的异步防重复提交会让触发按钮立即 disabled，浏览器随后可能把焦点
+        // 移到 body；必须在禁用前保存触发元素，关闭后才能正确归还焦点。
+        returnFocusRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
         setState({ ...options, resolve });
       }),
     [],
@@ -67,19 +73,13 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  // 打开时聚焦确认按钮：键盘用户回车即确认，Esc 取消。
-  useEffect(() => {
-    if (!state) return;
-    confirmButtonRef.current?.focus();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        settle(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [settle, state]);
+  useDialogFocus({
+    open: Boolean(state),
+    dialogRef,
+    onEscape: () => settle(false),
+    initialFocusRef: confirmButtonRef,
+    returnFocusRef,
+  });
 
   const value = useMemo(() => confirm, [confirm]);
 
@@ -93,6 +93,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
           onClick={() => settle(false)}
         >
           <div
+            ref={dialogRef}
             role="dialog"
             aria-modal="true"
             aria-labelledby="confirm-dialog-title"

@@ -21,6 +21,30 @@ from app.modules.tender.ocr import OcrPage, OcrQuotaError, OcrResult
 from tests.support import sample_tender_docx
 
 
+@pytest.mark.integration
+async def test_matrix_only_uses_latest_tender_version() -> None:
+    from tests.support import cleanup_tenants, login, seed_tenant_user
+
+    tenant, _, email = await seed_tenant_user("matrix-version")
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = await login(client, email)
+            project = await client.post("/api/v1/projects", headers=headers, json={"name": "版本核验"})
+            path = f"/api/v1/projects/{project.json()['id']}"
+            for title in ("技术方案", "商务报价"):
+                text = f"评标办法\n{title}（40分）：方案完整。"
+                upload = await client.post(f"{path}/documents", headers=headers,
+                                           files={"file": ("tender.txt", text.encode(), "text/plain")})
+                assert upload.json()["document"]["parse_status"] == "parsed"
+                assert (await client.get(f"{path}/matrix", headers=headers)).json() == []
+                built = await client.post(f"{path}/matrix", headers=headers)
+                assert [row["item"] for row in built.json()] == [title]
+                saved = await client.get(f"{path}/matrix", headers=headers)
+                assert [row["item"] for row in saved.json()] == [title]
+    finally:
+        await cleanup_tenants([tenant])
+
+
 class FakeLLM:
     def configured(self) -> bool:
         return True
@@ -142,7 +166,7 @@ async def test_project_tender_intelligence_pipeline() -> None:
                     "name": "涉密信息系统集成",
                     "level": "乙级",
                     "cert_no": "SEC-001",
-                    "valid_to": "2027-01-01",
+                    "valid_to": "2099-12-31",
                 },
                 headers=headers,
             )
@@ -155,7 +179,7 @@ async def test_project_tender_intelligence_pipeline() -> None:
                     "name": "张三",
                     "cert_type": "PMP",
                     "cert_no": "PMP-001",
-                    "valid_to": "2027-01-01",
+                    "valid_to": "2099-12-31",
                 },
                 headers=headers,
             )
@@ -179,7 +203,7 @@ async def test_project_tender_intelligence_pipeline() -> None:
                 json={
                     "company_id": company_id,
                     "name": "某涉密系统集成项目",
-                    "bid_deadline": "2026-11-10T09:00:00Z",
+                    "bid_deadline": "2099-12-31T09:00:00Z",
                 },
                 headers=headers,
             )
@@ -398,7 +422,12 @@ async def test_project_tender_intelligence_pipeline() -> None:
 
             edited = await client.patch(
                 f"/api/v1/sections/{scoring['id']}",
-                json={"content_text": "本项目报价 999999 元，工期 12 个月。"},
+                json={
+                    "content_text": (
+                        "本项目报价 999999 元，工期 12 个月；项目负责人持有 PMP-001 证书；"
+                        "政务云系统集成项目于 2025-06-30 完成。"
+                    )
+                },
                 headers=headers,
             )
             assert edited.status_code == 200, edited.text
@@ -411,6 +440,22 @@ async def test_project_tender_intelligence_pipeline() -> None:
             assert any(
                 link["status"] == "unsourced" for link in checked.json()["evidence"]
             )
+            # 资产来源的引用必须是可读名称（不是 UUID），用户才能从核查明细认出是哪条资产。
+            asset_links = [
+                link
+                for link in checked.json()["evidence"]
+                if link["status"] == "sourced" and link["source_type"] == "performances"
+            ]
+            assert asset_links, checked.json()["evidence"]
+            assert asset_links[0]["source_ref"] == "政务云系统集成项目 1"
+            # 证书编号主张也应能命中人员资产，而不是被当成无源内容。
+            cert_links = [
+                link
+                for link in checked.json()["evidence"]
+                if link["status"] == "sourced" and link["source_type"] == "personnel"
+            ]
+            assert cert_links, checked.json()["evidence"]
+            assert cert_links[0]["source_ref"] == "张三"
             rejected_approval = await client.post(
                 f"/api/v1/sections/{scoring['id']}/approve",
                 json={"acknowledge_unsourced": False},
@@ -430,6 +475,39 @@ async def test_project_tender_intelligence_pipeline() -> None:
                 row for row in section_rows if row["section_type"] == "qualification"
             )
             for section in (cover, qualification_section):
+                response = await client.post(
+                    f"/api/v1/sections/{section['id']}/approve",
+                    json={"acknowledge_unsourced": True},
+                    headers=headers,
+                )
+                assert response.status_code == 200, response.text
+
+            # 部分章节未审批时默认拒绝导出（即使响应表闸门被强制跳过），避免静默丢章
+            partial_blocked = await client.post(
+                f"/api/v1/projects/{project_id}/export/docx",
+                json={"dark_bid": False, "acknowledge_unresolved": True},
+                headers=headers,
+            )
+            assert partial_blocked.status_code == 409, partial_blocked.text
+            assert "unapproved_sections" in partial_blocked.text, partial_blocked.text
+            partial_allowed = await client.post(
+                f"/api/v1/projects/{project_id}/export/docx",
+                json={
+                    "dark_bid": False,
+                    "acknowledge_unresolved": True,
+                    "allow_partial": True,
+                },
+                headers=headers,
+            )
+            assert partial_allowed.status_code == 200, partial_allowed.text
+
+            # 补齐其余章节，后续走"全量导出"路径
+            remaining = await client.get(
+                f"/api/v1/projects/{project_id}/sections", headers=headers
+            )
+            for section in remaining.json():
+                if section["status"] == "approved":
+                    continue
                 response = await client.post(
                     f"/api/v1/sections/{section['id']}/approve",
                     json={"acknowledge_unsourced": True},
@@ -662,6 +740,30 @@ async def test_bid_deadline_backfilled_only_from_explicit_clock_time() -> None:
         )
         assert with_clock is not None and str(with_clock).startswith("2027-03-05T06:30"), with_clock
 
+        # 项目上手填的截止时间与招标文件不一致时，以招标文件为准并留痕
+        mismatch = await client.post(
+            "/api/v1/projects",
+            json={"name": "截止时间不一致项目", "bid_deadline": "2027-03-01T09:00:00+08:00"},
+            headers=headers,
+        )
+        mismatch_id = mismatch.json()["id"]
+        fixed = await client.post(
+            f"/api/v1/projects/{mismatch_id}/documents",
+            files={
+                "file": (
+                    "tender.txt",
+                    "某运维服务项目招标文件\n投标截止时间为 2027年3月5日 14:30。\n".encode(),
+                    "text/plain",
+                )
+            },
+            headers=headers,
+        )
+        assert fixed.status_code == 200, fixed.text
+        source = fixed.json()["constraint"]["parse_meta"]["bid_deadline_source"]
+        assert source["previous"] and source["current"].startswith("2027-03-05T14:30")
+        refreshed = await client.get(f"/api/v1/projects/{mismatch_id}", headers=headers)
+        assert str(refreshed.json()["project"]["bid_deadline"]).startswith("2027-03-05T06:30")
+
         date_only = await deadline_after_upload(
             "无钟点截止项目", "某运维服务项目招标文件\n投标截止时间为 2027年3月5日。\n"
         )
@@ -669,3 +771,28 @@ async def test_bid_deadline_backfilled_only_from_explicit_clock_time() -> None:
 
         silent = await deadline_after_upload("无截止表述项目", "某运维服务项目招标文件\n预算 100 万元。\n")
         assert silent is None
+
+
+async def test_manual_project_creation_without_opportunity() -> None:
+    """不依赖商机的手工立项：名称/编号/采购人/截止时间可直接写入。"""
+    _, email = await _seed_tenant("manual-project")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post(
+            "/api/v1/auth/login", json={"email": email, "password": "Password123!"}
+        )
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        created = await client.post(
+            "/api/v1/projects",
+            headers=headers,
+            json={
+                "name": "手工立项项目",
+                "code": "MANUAL-001",
+                "buyer": "某采购人",
+                "bid_deadline": "2027-01-08T09:30:00+08:00",
+            },
+        )
+        assert created.status_code == 201, created.text
+        body = created.json()
+        assert body["buyer"] == "某采购人"
+        assert body["code"] == "MANUAL-001"
+        assert str(body["bid_deadline"]).startswith("2027-01-08T01:30"), body["bid_deadline"]

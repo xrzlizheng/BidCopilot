@@ -6,6 +6,7 @@ from fastapi import Request
 from redis.asyncio import Redis
 
 from app.config import get_settings
+from app.db.redis import get_redis_client
 
 logger = logging.getLogger("bidcopilot.auth.rate_limit")
 
@@ -15,13 +16,7 @@ _fallback_counts: dict[str, tuple[int, float]] = {}
 
 
 def _client() -> Redis:
-    settings = get_settings()
-    return Redis.from_url(
-        settings.REDIS_URL,
-        socket_connect_timeout=1,
-        socket_timeout=1,
-        decode_responses=True,
-    )
+    return get_redis_client()
 
 
 def client_ip(request: Request) -> str:
@@ -50,11 +45,8 @@ async def login_allowed(ip: str, email: str) -> bool:
     settings = get_settings()
     try:
         client = _client()
-        try:
-            account = int(await client.get(_account_key(email)) or 0)
-            ip_failures = int(await client.get(_ip_key(ip)) or 0)
-        finally:
-            await client.aclose()
+        account = int(await client.get(_account_key(email)) or 0)
+        ip_failures = int(await client.get(_ip_key(ip)) or 0)
     except Exception:
         logger.warning("login rate limit unavailable; using in-process fallback", exc_info=True)
         return _fallback_allowed(ip, email, settings)
@@ -104,13 +96,10 @@ async def record_login_failure(ip: str, email: str) -> None:
     keys = (_account_key(email), _ip_key(ip))
     try:
         client = _client()
-        try:
-            for key in keys:
-                count = await client.incr(key)
-                if count == 1:
-                    await client.expire(key, settings.LOGIN_WINDOW_SECONDS)
-        finally:
-            await client.aclose()
+        for key in keys:
+            count = await client.incr(key)
+            if count == 1:
+                await client.expire(key, settings.LOGIN_WINDOW_SECONDS)
     except Exception:
         # 仅 Redis 不可用时才落进程内降级计数。Redis 正常期间绝不累积 fallback：
         # 否则故障恢复后陈旧计数仍在，下次 Redis 抖动会直接误锁正常用户。
@@ -124,15 +113,12 @@ async def record_login_failure(ip: str, email: str) -> None:
     _fallback_clear(keys)
 
 
-async def reset_login_failures(email: str, ip: str | None = None) -> None:
+async def reset_login_failures(email: str, *, ip: str | None = None) -> None:
     """登录成功清零。传入 ip 时同时清理 IP 维度（fallback 与 Redis 双路）。"""
     keys = (_account_key(email), _ip_key(ip)) if ip is not None else (_account_key(email),)
     _fallback_clear(keys)
     try:
         client = _client()
-        try:
-            await client.delete(*keys)
-        finally:
-            await client.aclose()
+        await client.delete(*keys)
     except Exception:
         logger.warning("failed to reset login failures", exc_info=True)

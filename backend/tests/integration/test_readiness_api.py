@@ -100,12 +100,19 @@ async def test_readiness_checklist_init_confirm_export_and_template_guard() -> N
                 "/api/v1/projects", json={"name": "政采清单项目"}, headers=headers
             )
             other_id = other.json()["id"]
+            workspace = await client.get(f"/api/v1/projects/{other_id}/workspace", headers=headers)
+            assert workspace.status_code == 200, workspace.text
+            assert workspace.json()["readiness"] is None
             gov = await client.get(
                 f"/api/v1/projects/{other_id}/readiness",
                 params={"template_code": "gov_procurement_services"},
                 headers=headers,
             )
             assert gov.status_code == 200, gov.text
+            overview = await client.get(f"/api/v1/projects/{other_id}/workspace", headers=headers)
+            assert overview.json()["readiness"] == gov.json()["summary"]
+            stable = await client.get(f"/api/v1/projects/{other_id}/readiness?refresh=false", headers=headers)
+            assert [i["synced_at"] for i in stable.json()["items"]] == [i["synced_at"] for i in gov.json()["items"]]
             assert gov.json()["template"]["code"] == "gov_procurement_services"
 
             conflict = await client.get(
@@ -114,5 +121,73 @@ async def test_readiness_checklist_init_confirm_export_and_template_guard() -> N
                 headers=headers,
             )
             assert conflict.status_code == 409, conflict.text
+    finally:
+        await cleanup_tenants([tenant_id])
+
+
+@pytest.mark.integration
+async def test_readiness_due_dates_sync_when_bid_deadline_updates_preserving_manual_edits() -> None:
+    """回归：上传招标文件或编辑项目修改截止时间后，交标自查未手改项的 due_at 须同步重算。"""
+    tenant_id, _, email = await seed_tenant_user("readiness-deadline-sync")
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = await login(client, email)
+            created = await client.post(
+                "/api/v1/projects",
+                json={"name": "截止联动测试项目", "bid_deadline": "2099-01-10T09:00:00Z"},
+                headers=headers,
+            )
+            assert created.status_code == 201, created.text
+            project_id = created.json()["id"]
+
+            # 首次加载初始化自查清单（qual_license 默认 offset=-7 => 2099-01-03）
+            initial = await client.get(
+                f"/api/v1/projects/{project_id}/readiness", headers=headers
+            )
+            assert initial.status_code == 200, initial.text
+            items = initial.json()["items"]
+            assert items[0]["due_at"].startswith("2099-01-03")
+            second_id = items[1]["id"]
+
+            # 人工覆盖第 2 项的截止时间
+            manual = await client.patch(
+                f"/api/v1/projects/{project_id}/readiness/{second_id}",
+                json={"due_at": "2098-12-01T00:00:00Z"},
+                headers=headers,
+            )
+            assert manual.status_code == 200, manual.text
+
+            # 上传招标文件将投标截止改为 2099-02-20 09:00（+08:00 => 01:00Z）
+            tender = "某信息化项目招标文件\n投标截止时间为 2099年2月20日 09:00。\n预算 100 万元。\n"
+            uploaded = await client.post(
+                f"/api/v1/projects/{project_id}/documents",
+                files={"file": ("tender.txt", tender.encode("utf-8"), "text/plain")},
+                headers=headers,
+            )
+            assert uploaded.status_code == 200, uploaded.text
+
+            after_upload = await client.get(
+                f"/api/v1/projects/{project_id}/readiness", headers=headers
+            )
+            assert after_upload.status_code == 200, after_upload.text
+            after_items = after_upload.json()["items"]
+            assert after_items[0]["due_at"].startswith("2099-02-13"), after_items[0]["due_at"]
+            assert after_items[1]["due_at"].startswith("2098-12-01"), "手工改过的截止时间不得被覆盖"
+
+            # 再通过项目编辑设置内部截止 2099-02-15，基准切换为 internal_deadline
+            patched = await client.patch(
+                f"/api/v1/projects/{project_id}",
+                json={"internal_deadline": "2099-02-15T09:00:00Z"},
+                headers=headers,
+            )
+            assert patched.status_code == 200, patched.text
+
+            after_patch = await client.get(
+                f"/api/v1/projects/{project_id}/readiness", headers=headers
+            )
+            assert after_patch.status_code == 200, after_patch.text
+            patch_items = after_patch.json()["items"]
+            assert patch_items[0]["due_at"].startswith("2099-02-08"), patch_items[0]["due_at"]
+            assert patch_items[1]["due_at"].startswith("2098-12-01")
     finally:
         await cleanup_tenants([tenant_id])

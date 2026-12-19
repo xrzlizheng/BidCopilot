@@ -61,11 +61,29 @@ def read_rows(filename: str, content: bytes) -> list[dict[str, Any]]:
     raise ValidationAppError("仅支持 .csv 与 .xlsx 文件")
 
 
+FIELD_LABELS = {
+    "company_name": "企业名称",
+    "name": "名称",
+    "cert_type": "证书类型",
+    "project_name": "项目名称",
+    "check_item": "检查项",
+    "status": "状态",
+}
+
+
+class ImportRowError(ValueError):
+    """带字段名的行级错误，供导入结果与 CSV 明细定位。"""
+
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
 def _required(data: dict[str, Any], field: str) -> str:
     value = data.get(field)
     text = str(value).strip() if value is not None else ""
     if not text:
-        raise ValueError(f"{field} is required")
+        raise ImportRowError(field, f"{FIELD_LABELS.get(field, field)}不能为空")
     return text
 
 
@@ -150,10 +168,11 @@ async def import_assets(
             )
             imported += 1
         except Exception as exc:
+            field = getattr(exc, "field", None)
             errors.append(
                 ImportErrorItem(
                     row=index,
-                    field=None,
+                    field=FIELD_LABELS.get(field, field) if field else None,
                     message=str(exc) or exc.__class__.__name__,
                 )
             )

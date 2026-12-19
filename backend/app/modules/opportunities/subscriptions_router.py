@@ -21,6 +21,7 @@ from app.modules.opportunities.subscriptions import (
     list_subscriptions,
     owned_subscription,
     run_subscription,
+    subscription_backoff_until,
     subscription_lock,
     update_subscription,
 )
@@ -34,8 +35,13 @@ async def list_opportunity_subscriptions(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, object]:
     rows = await list_subscriptions(session, tenant_id=user.tenant_id, user_id=user.id)
+    items: list[OpportunitySubscriptionResponse] = []
+    for row in rows:
+        payload = OpportunitySubscriptionResponse.model_validate(row)
+        payload.backoff_until = await subscription_backoff_until(session, row)
+        items.append(payload)
     return {
-        "items": [OpportunitySubscriptionResponse.model_validate(row) for row in rows],
+        "items": items,
         "total": len(rows),
     }
 
@@ -97,4 +103,3 @@ async def run_opportunity_subscription(
         run = await run_subscription(session, adapter, subscription, actor_id=user.id)
         payload = SyncRunResponse.model_validate(run)
     return payload
-

@@ -1,6 +1,7 @@
 import logging
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler  # type: ignore[import-untyped]
+from apscheduler.triggers.date import DateTrigger  # type: ignore[import-untyped]
 from apscheduler.triggers.interval import IntervalTrigger  # type: ignore[import-untyped]
 
 from app.config import get_settings
@@ -162,6 +163,22 @@ def build_scheduler() -> AsyncIOScheduler:
         misfire_grace_time=300,
         coalesce=True,
         max_instances=1,
+        replace_existing=True,
+    )
+    # 启动即跑一次清扫：进程重启留下的 running 记录要立刻收尾，
+    # 否则要等到第一次定时触发（最长 10 分钟）才会消失。
+    scheduler.add_job(
+        _parse_job_recovery,
+        DateTrigger(run_date=None),
+        id="startup-parse-job-recovery",
+        misfire_grace_time=300,
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        _ai_run_recovery,
+        DateTrigger(run_date=None),
+        id="startup-ai-run-recovery",
+        misfire_grace_time=300,
         replace_existing=True,
     )
     scheduler.add_job(

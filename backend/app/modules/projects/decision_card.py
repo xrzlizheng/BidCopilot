@@ -16,7 +16,7 @@ from app.modules.projects.decision_evidence import (
     collect_decision_evidence,
     competition_signal,
 )
-from app.modules.projects.matching import legacy_decision_payload
+from app.modules.projects.matching import asset_coverage, legacy_decision_payload
 from app.modules.projects.models import BidDecisionRun, BidProject
 from app.modules.projects.service import (
     build_matrix,
@@ -225,12 +225,10 @@ async def _risk_dimension(
     weight: float,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     report, findings = await _latest_report(session, project.tenant_id, project.id)
-    if project.bid_deadline is None and report is None:
-        return _dimension("risk", None, weight, "缺少截止时间与合规报告", scored=False), []
     vetoes: list[dict[str, Any]] = []
     score = Decimal("100")
     reasons: list[str] = []
-    if project.bid_deadline is not None and project.bid_deadline < datetime.now(UTC):
+    if project.bid_deadline is not None and project.bid_deadline <= datetime.now(UTC):
         vetoes.append(
             {"code": "DEADLINE_PASSED", "label": "投标截止已过", "reason": "项目已过投标截止时间"}
         )
@@ -288,6 +286,10 @@ async def _risk_dimension(
     ):
         score -= Decimal("20")
         reasons.append("保证金超过估算价 2%")
+    if project.bid_deadline is None:
+        if report is None and not reasons:
+            return _dimension("risk", None, weight, "缺少截止时间与合规报告", scored=False), []
+        reasons.append("投标截止时间未确认，请核对原文")
     return _dimension(
         "risk",
         _clamp_score(score),
@@ -442,21 +444,30 @@ async def compute_legacy_decision(
             row.model_dump()
             for row in await build_matrix(session, tenant_id, project_id, user=user)
         ]
+    # 硬否决（投标截止已过 / 专门面向中小企业而本企业非中小企业）与完整引擎同源：
+    # 复用 _risk_dimension，不在 legacy 里另写一套，也不再写死 vetoes=[]。
+    _, vetoes = await _risk_dimension(
+        session,
+        project,
+        (constraint.payload or {}) if constraint is not None else {},
+        0.0,
+    )
     payload = legacy_decision_payload(
-        [item.model_dump() for item in qualifications], matrix
+        [item.model_dump() for item in qualifications], matrix, vetoes,
+        deadline_known=project.bid_deadline is not None,
     )
     statuses = [item.status for item in qualifications]
-    coverage = [row.get("coverage_status") for row in matrix]
+    coverage = asset_coverage(matrix)
     # 显式标注：字面量里混合 str/int/float/bool，不标注会被推断成 list[dict[str, object]]，
     # 与 _create_run 的 list[dict[str, Any]] 参数因不变性不兼容。
     dimensions: list[dict[str, Any]] = [
         {
             "key": "qualification",
             "label": DIMENSION_LABELS["qualification"],
-            "score": 0 if "FAIL" in statuses else (60 if "UNKNOWN" in statuses else 100),
+            "score": (0 if "FAIL" in statuses else 60 if "UNKNOWN" in statuses else 100) if statuses else None,
             "weight": 50,
-            "scored": True,
-            "reason": f"PASS {statuses.count('PASS')} / FAIL {statuses.count('FAIL')} / UNKNOWN {statuses.count('UNKNOWN')}",
+            "scored": bool(statuses),
+            "reason": payload["factors"][0]["value"],
             "source": "legacy",
         },
         {
@@ -474,9 +485,7 @@ async def compute_legacy_decision(
             ),
             "weight": 50,
             "scored": bool(coverage),
-            "reason": (
-                f"covered {coverage.count('covered')} / partial {coverage.count('partial')} / missing {coverage.count('missing')}"
-            ),
+            "reason": payload["factors"][1]["value"],
             "source": "legacy",
         },
     ]
@@ -488,7 +497,7 @@ async def compute_legacy_decision(
         user=user,
         inputs={},
         dimensions=dimensions,
-        vetoes=[],
+        vetoes=vetoes,
         score=None,
         computed_status=payload["status"],
         thresholds={},
@@ -562,7 +571,51 @@ async def compute_decision_card(
     quote = _decimal(inputs.get("quote_amount"))
     estimated_cost = _decimal(inputs.get("estimated_cost"))
     tax_rate = _decimal(inputs.get("tax_rate"))
-    if quote is not None and quote > 0 and estimated_cost is not None and tax_rate is not None:
+    budget_payload = payload.get("budget") or {}
+    budget_limit = (
+        _decimal(budget_payload.get("amount"))
+        if isinstance(budget_payload, dict)
+        else _decimal(budget_payload)
+    )
+    if (budget_limit is None or budget_limit <= 0) and project.opportunity_id is not None:
+        from app.modules.opportunities.models import Opportunity
+        from app.modules.opportunities.repository import OpportunityRepository
+
+        opportunity = (
+            await session.execute(
+                OpportunityRepository(session, tenant_id)
+                .scoped(select(Opportunity))
+                .where(Opportunity.id == project.opportunity_id)
+            )
+        ).scalar_one_or_none()
+        if opportunity is not None:
+            budget_limit = _decimal(opportunity.budget_amount)
+
+    over_budget = (
+        quote is not None
+        and quote > 0
+        and budget_limit is not None
+        and budget_limit > 0
+        and quote > budget_limit
+    )
+    if over_budget:
+        vetoes.append(
+            {
+                "code": "OVER_BUDGET",
+                "label": "报价超过采购预算/最高限价",
+                "reason": f"候选报价 {quote} 元高于预算/最高限价 {budget_limit} 元，唱标将直接废标",
+            }
+        )
+        dimension_rows.append(
+            _dimension(
+                "cost",
+                0.0,
+                float(weights["cost"]),
+                f"候选报价 {quote} 元超过预算/最高限价 {budget_limit} 元（直接废标风险）",
+                scored=True,
+            )
+        )
+    elif quote is not None and quote > 0 and estimated_cost is not None and tax_rate is not None:
         margin = (quote * (Decimal("1") - tax_rate) - estimated_cost) / quote
         cost_dimension = _dimension(
             "cost",
@@ -621,7 +674,9 @@ async def compute_decision_card(
     elif len(scored) < 3 or score is None:
         computed_status = "insufficient_data"
     elif score is not None and score >= float(thresholds.get("invest_min", 70)):
-        computed_status = "Conditional Go" if not cost_scored else "Go"
+        # 高综合分不能替代资格确认；没有资格条款和存在待确认项都不能无条件建议投标。
+        ready = cost_scored and qualification["score"] == 100 and project.bid_deadline is not None
+        computed_status = "Go" if ready else "Conditional Go"
     elif score is not None and score >= float(thresholds.get("pending_min", 50)):
         computed_status = "Conditional Go"
     else:
@@ -728,6 +783,15 @@ async def confirm_decision_card(
     ).scalar_one_or_none()
     if run is None:
         raise NotFoundError("决策卡不存在")
+    if human_status != "No-Go" and project.bid_deadline and project.bid_deadline <= datetime.now(UTC):
+        raise ValidationAppError("投标截止已过，不能确认投标；如有延期请更新截止时间并重新决策")
+    if human_status == "Go" and project.bid_deadline is None:
+        raise ValidationAppError("请先核实投标截止时间并重新决策")
+    snapshot = run.profile_snapshot or {}
+    if "bid_deadline" in snapshot:
+        previous = snapshot["bid_deadline"]
+        if (datetime.fromisoformat(previous) if previous else None) != project.bid_deadline:
+            raise ValidationAppError("投标截止时间已变更，请重新生成决策卡")
     external = _external_status(run.computed_status)
     if human_status != external and not (override_reason or "").strip():
         raise ValidationAppError("人工覆盖决策状态必须填写理由")

@@ -69,6 +69,7 @@ async def test_evidence_pack_contains_decision_readiness_and_ai_usage() -> None:
         with zipfile.ZipFile(BytesIO(exported.content)) as archive:
             names = set(archive.namelist())
             assert {
+                "README.md",
                 "manifest.json",
                 "decision-card.json",
                 "readiness.json",
@@ -77,6 +78,9 @@ async def test_evidence_pack_contains_decision_readiness_and_ai_usage() -> None:
                 "ai-usage.json",
                 "audit-events.json",
             } <= names
+            readme = archive.read("README.md").decode("utf-8")
+            assert "文件索引" in readme
+            assert "responses.xlsx" in readme
             manifest = json.loads(archive.read("manifest.json"))
             decision = json.loads(archive.read("decision-card.json"))
             readiness_payload = json.loads(archive.read("readiness.json"))

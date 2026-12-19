@@ -149,7 +149,15 @@ def check_quote_arithmetic(rule: Rule, context: Any, finding: Any) -> list[dict[
         value = _decimal_amount(match.group(2), match.group(3))
         if value is not None and value > 0:
             labeled.append((match.group(1), value))
-    distinct = sorted({str(value) for _, value in labeled})
+    latest_quote = getattr(context, "latest_quote_amount", None)
+    if latest_quote is not None:
+        try:
+            quote_value = Decimal(str(latest_quote))
+        except (InvalidOperation, ValueError):
+            quote_value = None
+        if quote_value is not None and quote_value > 0:
+            labeled.append(("报价单总额", quote_value))
+    distinct = sorted({str(value.quantize(Decimal("0.01"))) for _, value in labeled})
     if len(distinct) > 1:
         samples = "；".join(f"{label} {value}" for label, value in labeled[:6])
         results.append(

@@ -20,6 +20,7 @@ COMPANY_NAME = "北京华信科技有限公司"
 CREDIT_CODE = "91110108MA01ABCD2X"
 PHONE = "010-88886666"
 PERSON = "张三"
+CERT_NO = "BJ-2024-000123"
 
 
 async def _seed() -> tuple[UUID, UUID]:
@@ -79,6 +80,7 @@ async def _seed() -> tuple[UUID, UUID]:
                 dedup_key=f"p-{uuid4().hex[:8]}",
                 name=PERSON,
                 cert_type="一级建造师",
+                cert_no=CERT_NO,
                 source="manual",
             )
         )
@@ -93,7 +95,7 @@ async def _seed() -> tuple[UUID, UUID]:
         await session.flush()
         leaks = (
             f"我公司（{COMPANY_NAME}）承诺：项目经理{PERSON}，联系电话 {PHONE}，"
-            f"统一社会信用代码 {CREDIT_CODE}。"
+            f"统一社会信用代码 {CREDIT_CODE}，证书编号 {CERT_NO}。"
         )
         session.add(
             BidSection(
@@ -148,7 +150,7 @@ async def test_dark_bid_export_strips_identity_and_metadata() -> None:
                 dark_bid=True,
             )
         text = _document_text(dark)
-        for leak in (COMPANY_NAME, "北京华信科技", PERSON, PHONE, CREDIT_CODE, "我公司"):
+        for leak in (COMPANY_NAME, "北京华信科技", PERSON, PHONE, CREDIT_CODE, CERT_NO, "我公司"):
             assert leak not in text, leak
         assert "投标人" in text
         assert filename.endswith("_dark.docx")
@@ -168,6 +170,7 @@ async def test_dark_bid_export_strips_identity_and_metadata() -> None:
                 dark_bid=False,
             )
         assert COMPANY_NAME in _document_text(normal)
+        assert CERT_NO in _document_text(normal)
         assert normal_name.endswith("_normal.docx")
     finally:
         await _cleanup(tenant_id)

@@ -206,3 +206,70 @@ async def test_decision_card_penalizes_bid_risks() -> None:
     finally:
         await cleanup_tenants([tenant_id])
 
+
+@pytest.mark.integration
+@pytest.mark.parametrize("label", ["投标截止时间", "投标截止时间、开标时间"])
+async def test_legacy_decision_button_respects_deadline_passed_veto(label: str) -> None:
+    """回归：主流程「生成决策」(legacy /decision) 曾写死 vetoes=[]，
+    截止已过的项目仍给「有条件投标」，且会覆盖决策卡已算出的 No-Go。"""
+    tenant_id, _, email = await seed_tenant_user("decision-legacy-deadline")
+    expired = TENDER.replace("投标截止时间：2027-01-08 10:00", f"{label}：2020年1月8日9点30分")
+    assert expired != TENDER
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = await login(client, email)
+            project = await client.post(
+                "/api/v1/projects", json={"name": "截止已过项目"}, headers=headers
+            )
+            project_id = project.json()["id"]
+            uploaded = await client.post(
+                f"/api/v1/projects/{project_id}/documents",
+                files={"file": ("tender.txt", expired.encode(), "text/plain")},
+                headers=headers,
+            )
+            assert uploaded.status_code == 200, uploaded.text
+
+            legacy = await client.post(
+                f"/api/v1/projects/{project_id}/decision", headers=headers
+            )
+            assert legacy.status_code == 200, legacy.text
+            decision = legacy.json()["decision"]
+            assert decision["status"] == "No-Go", decision
+            assert "投标截止已过" in decision["summary"]
+
+            saved = await client.get(
+                f"/api/v1/projects/{project_id}/decision", headers=headers
+            )
+            assert saved.json()["status"] == "No-Go"
+
+            runs = await client.get(
+                f"/api/v1/projects/{project_id}/decision-card/runs", headers=headers
+            )
+            assert runs.json()[0]["engine_mode"] == "legacy"
+            assert [v["code"] for v in runs.json()[0]["vetoes"]] == ["DEADLINE_PASSED"]
+
+            path = f"/api/v1/projects/{project_id}/decision-card"
+            card = await client.post(path, json={"inputs": {}}, headers=headers)
+            assert card.json()["computed_status"] == "No-Go"
+            assert any(v["code"] == "DEADLINE_PASSED" for v in card.json()["vetoes"])
+            override = await client.patch(
+                path, headers=headers, json={"human_status": "Go", "override_reason": "抢投"}
+            )
+            assert override.status_code == 422
+            assert (await client.get(path, headers=headers)).json()["status"] == "No-Go"
+            amended = await client.post(
+                f"/api/v1/projects/{project_id}/documents",
+                data={"document_kind": "amendment"},
+                files={"file": ("延期.txt", "投标截止时间、开标时间现延期至2099年2月8日10点。".encode(), "text/plain")},
+                headers=headers,
+            )
+            assert amended.status_code == 200, amended.text
+            changed = (await client.get(f"/api/v1/projects/{project_id}", headers=headers)).json()["project"]
+            assert changed["bid_deadline"] == "2099-02-08T02:00:00Z"
+            assert changed["decision_status"] is None
+            previous = await client.patch(
+                path, headers=headers, json={"human_status": "Go", "override_reason": "延期"}
+            )
+            assert previous.status_code == 422 and "重新生成" in previous.json()["message"]
+    finally:
+        await cleanup_tenants([tenant_id])

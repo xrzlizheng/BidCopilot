@@ -1,11 +1,13 @@
 import asyncio
+import contextlib
+import importlib
 from logging.config import fileConfig
 
+from alembic import context
 from sqlalchemy import pool, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from alembic import context
 from app.config import get_settings
 from app.db.base import Base
 from app.modules.access import models as access_models  # noqa: F401
@@ -29,6 +31,10 @@ from app.modules.pricing import models as pricing_models  # noqa: F401
 from app.modules.projects import models as project_models  # noqa: F401
 from app.modules.projects import receipt_models as project_receipt_models  # noqa: F401
 from app.modules.system import models as system_models  # noqa: F401
+
+# 企业版扩展点：overlay 提供 platform 模块时注入 tenant_plans 表元数据。
+with contextlib.suppress(ImportError):
+    importlib.import_module("app.modules.platform.plan_models")
 
 config = context.config
 

@@ -874,15 +874,22 @@ def test_round3_audit_hardening(monkeypatch) -> None:
             )
         )
 
+    from contextlib import asynccontextmanager
+
     import app.modules.quota.policy as quota_policy
 
     async def no_seat_limit(*_args: Any, **_kwargs: Any) -> None:
         return None
 
+    @asynccontextmanager
+    async def no_seat_guard(*_args: Any, **_kwargs: Any):
+        yield
+
     async def fake_assignable(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {"bid_engineer": SimpleNamespace(id=uuid4(), permissions=["project:read"])}
 
     monkeypatch.setattr(quota_policy, "enforce_seat_limit", no_seat_limit)
+    monkeypatch.setattr(quota_policy, "seat_creation_guard", no_seat_guard)
     monkeypatch.setattr(users_service, "_assignable_roles", fake_assignable)
     monkeypatch.setattr(users_service, "_ensure_role_ceiling", lambda *_a, **_kw: None)
 

@@ -3,7 +3,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.errors import ConflictError, NotFoundError
+from app.core.errors import ConflictError
 from app.db.locks import advisory_lock
 from app.db.session import get_session
 from app.modules.audit.service import AuditService
@@ -108,16 +108,16 @@ async def get_evaluations(
 
 @router.get(
     "/projects/{project_id}/evaluations/latest",
-    response_model=EvaluationResponse,
+    response_model=EvaluationResponse | None,
 )
 async def get_latest_evaluation(
     project_id: UUID,
     user: CurrentUser = Depends(require_permission("project:read")),
     session: AsyncSession = Depends(get_session),
-) -> EvaluationResponse:
+) -> EvaluationResponse | None:
     records = await list_evaluations(session, user.tenant_id, project_id)
     if not records:
-        raise NotFoundError("评标记录不存在")
+        return None
     return EvaluationResponse.model_validate(records[0])
 
 

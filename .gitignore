@@ -45,6 +45,7 @@ Thumbs.db
 .vscode/
 
 # Local runtime / test artifacts
+.ux/
 backend/.snapshots/
 backend/.snapshots-test/
 .snapshots-test/

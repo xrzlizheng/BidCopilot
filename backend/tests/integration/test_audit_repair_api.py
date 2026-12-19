@@ -104,7 +104,9 @@ async def test_repair_chain_after_pruned_rows() -> None:
             "tenant_id": str(tenant_id),
             "event_count": 4,
             "first_bad_seq": first_bad_seq,
+            "missing_seq_ranges": [[deleted_seq, deleted_seq]],
             "missing_seqs": expected_missing,
+            "missing_seqs_truncated": False,
             "repaired_count": 3,
             "dry_run": True,
         }
@@ -118,7 +120,9 @@ async def test_repair_chain_after_pruned_rows() -> None:
             report = await AuditService(session).repair_chain(tenant_id)
         assert report["dry_run"] is False
         assert report["first_bad_seq"] == first_bad_seq
+        assert report["missing_seq_ranges"] == [[deleted_seq, deleted_seq]]
         assert report["missing_seqs"] == expected_missing
+        assert report["missing_seqs_truncated"] is False
         assert report["repaired_count"] == 3
         async with SessionLocal() as session:
             assert await AuditService(session).verify_chain(tenant_id) is True
@@ -132,7 +136,9 @@ async def test_repair_chain_after_pruned_rows() -> None:
         assert repair.data == {
             "from_seq": first_bad_seq,
             "to_seq": seqs[-1],
+            "missing_seq_ranges": [[deleted_seq, deleted_seq]],
             "missing_seqs": expected_missing,
+            "missing_seqs_truncated": False,
             "repaired_count": 3,
             "reason": "pruned audit rows broke prev_hash links",
         }
@@ -181,7 +187,9 @@ async def test_repair_chain_empty_tenant_is_noop() -> None:
             "tenant_id": str(tenant_id),
             "event_count": 0,
             "first_bad_seq": None,
+            "missing_seq_ranges": [],
             "missing_seqs": [],
+            "missing_seqs_truncated": False,
             "repaired_count": 0,
             "dry_run": False,
         }
@@ -194,5 +202,54 @@ async def test_repair_chain_empty_tenant_is_noop() -> None:
                 )
             ).scalar_one()
         assert count == 0
+    finally:
+        await cleanup_tenants([tenant_id])
+
+
+@pytest.mark.integration
+async def test_repair_chain_compacts_large_missing_gap_in_report_and_audit_event() -> None:
+    tenant_id, user_id, _email = await seed_tenant_user("audit-repair-large-gap")
+    try:
+        async with SessionLocal() as session:
+            service = AuditService(session)
+            appended = []
+            for index in range(125):
+                appended.append(
+                    await service.append(
+                        tenant_id=tenant_id,
+                        actor_id=user_id,
+                        action="test.append",
+                        resource_type="test",
+                        resource_id=str(index),
+                    )
+                )
+            await session.commit()
+            range_start = appended[1].seq
+            range_end = appended[120].seq
+            await session.execute(
+                text("DELETE FROM audit_events WHERE tenant_id = :tenant_id AND seq BETWEEN :start AND :end"),
+                {"tenant_id": tenant_id, "start": range_start, "end": range_end},
+            )
+            await session.commit()
+
+        async with SessionLocal() as session:
+            report = await AuditService(session).repair_chain(tenant_id, dry_run=True)
+        assert report["missing_seq_ranges"] == [[range_start, range_end]]
+        assert len(report["missing_seqs"]) == 100
+        assert report["missing_seqs_truncated"] is True
+
+        async with SessionLocal() as session:
+            repaired = await AuditService(session).repair_chain(tenant_id)
+        assert repaired["missing_seq_ranges"] == [[range_start, range_end]]
+        assert len(repaired["missing_seqs"]) == 100
+        assert repaired["missing_seqs_truncated"] is True
+
+        repairs = await _repair_events(tenant_id)
+        assert len(repairs) == 1
+        assert repairs[0].data["missing_seq_ranges"] == [[range_start, range_end]]
+        assert len(repairs[0].data["missing_seqs"]) == 100
+        assert repairs[0].data["missing_seqs_truncated"] is True
+        async with SessionLocal() as session:
+            assert await AuditService(session).verify_chain(tenant_id) is True
     finally:
         await cleanup_tenants([tenant_id])

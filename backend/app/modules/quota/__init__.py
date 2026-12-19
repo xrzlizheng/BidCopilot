@@ -4,6 +4,7 @@ from app.modules.quota.policy import (
     enforce_project_limit,
     enforce_seat_limit,
     project_creation_guard,
+    seat_creation_guard,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "enforce_project_limit",
     "enforce_seat_limit",
     "project_creation_guard",
+    "seat_creation_guard",
 ]

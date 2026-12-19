@@ -44,7 +44,8 @@ from app.modules.opportunities.repository import (
     TenantSettingRepository,
 )
 from app.modules.projects.models import BidProject, TenderConstraint
-from app.modules.projects.repository import ProjectRepository
+from app.modules.projects.repository import ProjectRepository, opportunity_project_key
+from app.modules.projects.service import resolve_project_name
 from app.modules.system.models import TenantSetting
 
 
@@ -312,15 +313,7 @@ def requirements_from_constraint(payload: dict[str, Any] | None) -> list[dict[st
 async def load_constraint_requirements(
     session: AsyncSession, *, tenant_id: UUID, opportunity_id: UUID
 ) -> list[dict[str, Any]]:
-    project = (
-        await session.execute(
-            ProjectRepository(session, tenant_id)
-            .scoped(select(BidProject))
-            .where(BidProject.opportunity_id == opportunity_id)
-            .order_by(BidProject.created_at.asc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
+    project = await ProjectRepository(session, tenant_id).first_for_opportunity(opportunity_id)
     if project is None:
         return []
     constraint = (
@@ -670,7 +663,7 @@ def validate_auto_match_settings(
     if not 0 <= skip <= 100 or not 0 <= recommend <= 100:
         raise ValidationAppError("匹配阈值必须在 0-100 之间")
     if skip > recommend:
-        raise ValidationAppError("skip_below_score 不得大于 recommend_min_score")
+        raise ValidationAppError("「跳过阈值」不能大于「推荐阈值」：请调低跳过分数或调高推荐分数")
     return {
         "enabled": bool(merged["enabled"]),
         "recommend_min_score": recommend,
@@ -890,17 +883,9 @@ async def ensure_project_for_match(
     settings: dict[str, Any],
 ) -> tuple[UUID | None, bool]:
     """在 advisory_lock 内检查并创建项目，保证同一机会只建一次。"""
-    lock_key = f"opportunity-auto-project:{tenant_id}:{opportunity.id}"
+    lock_key = opportunity_project_key(tenant_id, opportunity.id)
     async with advisory_lock(lock_key) as acquired:
-        existing = (
-            await session.execute(
-                ProjectRepository(session, tenant_id)
-                .scoped(select(BidProject))
-                .where(BidProject.opportunity_id == opportunity.id)
-                .order_by(BidProject.created_at.asc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
+        existing = await ProjectRepository(session, tenant_id).first_for_opportunity(opportunity.id)
         existing_id = existing.id if existing is not None else match.project_id
         plan = project_creation_plan(
             decision=match.decision,
@@ -920,12 +905,12 @@ async def ensure_project_for_match(
             project_creation_guard,
         )
 
-        async with project_creation_guard(tenant_id):
+        async with project_creation_guard(session, tenant_id):
             await enforce_project_limit(session, tenant_id)
             project = BidProject(
                 tenant_id=tenant_id,
                 opportunity_id=opportunity.id,
-                name=(opportunity.title or opportunity.project_name or "未命名投标项目")[:400],
+                name=(resolve_project_name(None, opportunity) or "未命名投标项目")[:400],
                 code=opportunity.project_code,
                 buyer=opportunity.buyer,
                 status="active",
@@ -1035,6 +1020,9 @@ async def compute_and_store_match(
     )
     row = (await session.execute(statement)).scalar_one()
     await session.commit()
+    # RETURNING 命中的是 identity map 里的既有实例，属性仍是 upsert 之前的旧值；
+    # 不 refresh 就会把旧 computed_at/score 返回给前端，用户点「重算」看起来毫无变化。
+    await session.refresh(row)
     project_created = False
     if auto_project and row.decision == "recommend":
         try:

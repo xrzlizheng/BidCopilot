@@ -73,6 +73,8 @@ export function DocumentDiffPanel({ projectId }: { projectId: string }) {
       queryClient.invalidateQueries({ queryKey: ["project-document-diff", projectId] });
       queryClient.invalidateQueries({ queryKey: ["project-responses", projectId] });
       queryClient.invalidateQueries({ queryKey: ["project-readiness", projectId] });
+      queryClient.invalidateQueries({ queryKey: ["project-workspace", projectId] });
+      queryClient.invalidateQueries({ queryKey: ["delivery-summary", projectId] });
     },
     onError: (error) =>
       setNotice({ tone: "error", text: error instanceof Error ? error.message : "应用失败" }),

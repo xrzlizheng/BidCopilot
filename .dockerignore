@@ -11,6 +11,9 @@ frontend/.next
 frontend/out
 frontend/coverage
 deploy/.env
+deploy/.env.*
+!deploy/.env.example
+.ux
 dist
 demo-site
 docs

@@ -388,6 +388,102 @@ def _keeprisk_configured() -> bool:
     return bool(settings.KEEPRISK_API_BASE_URL and settings.KEEPRISK_APP_CODE)
 
 
+# 上游限流时按固定周期重试等于一直撞墙：失败后按连续失败次数做指数退避。
+# 只读既有审计/运行记录，不引入新列；调度 tick 仍每分钟检查，到点自然重试。
+RATE_LIMIT_BACKOFF_BASE = 2
+RATE_LIMIT_BACKOFF_MAX_FACTOR = 8
+_RATE_LIMIT_MARKERS = ("rate", "限流", "ip 限制")
+
+
+def _looks_rate_limited(status: str | None, error_message: str | None) -> bool:
+    if (status or "").lower() == "rate_limited":
+        return True
+    text = (error_message or "").lower()
+    return any(marker in text for marker in _RATE_LIMIT_MARKERS)
+
+
+def rate_limit_backoff_deadline(
+    *,
+    last_run_at: datetime | None,
+    interval_minutes: int,
+    status: str | None,
+    error_message: str | None,
+    consecutive_failures: int = 1,
+) -> datetime | None:
+    """上一次是限流失败时，允许再次尝试的最早时间；否则返回 None。
+
+    退避倍数为 min(base^连续失败次数, max)：首次失败 2×，随后 4×、8×…最多 8 倍间隔。
+    纯函数，便于单测：调度器据此跳过「还没退避够」的订阅，避免反复撞限流。
+    """
+    if last_run_at is None or not _looks_rate_limited(status, error_message):
+        return None
+    exponent = max(consecutive_failures, 1)
+    factor = min(RATE_LIMIT_BACKOFF_BASE**exponent, RATE_LIMIT_BACKOFF_MAX_FACTOR)
+    return last_run_at + timedelta(minutes=interval_minutes * factor)
+
+
+async def subscription_backoff_until(
+    session: AsyncSession, subscription: OpportunitySubscription
+) -> datetime | None:
+    """该订阅若最近一次因上游限流失败，返回退避结束时间；否则 None。
+
+    调度器与订阅列表共用这一份判断：前者据此跳过，后者据此在界面上说明「何时会自动重试」。
+    """
+    if subscription.last_sync_run_id is None or subscription.last_run_at is None:
+        return None
+    last_run = await session.get(SourceSyncRun, subscription.last_sync_run_id)
+    if last_run is None or last_run.tenant_id != subscription.tenant_id:
+        return None
+    if not _looks_rate_limited(
+        last_run.source_status or last_run.status, last_run.error_message
+    ):
+        return None
+    consecutive = await consecutive_scheduled_failures(
+        session, subscription.id, tenant_id=subscription.tenant_id
+    )
+    return rate_limit_backoff_deadline(
+        last_run_at=subscription.last_run_at,
+        interval_minutes=subscription.interval_minutes,
+        status=last_run.source_status or last_run.status,
+        error_message=last_run.error_message,
+        consecutive_failures=consecutive,
+    )
+
+
+async def consecutive_scheduled_failures(
+    session: AsyncSession,
+    subscription_id: UUID,
+    *,
+    tenant_id: UUID,
+    limit: int = 10,
+) -> int:
+    """该订阅最近连续多少次「定时同步」失败（遇到成功即停）。
+
+    运行表没有 subscription_id 外键，审计事件里带了 subscription_id 与 status，
+    因此以审计历史为准；历史缺失时按 1 次计（仍会触发一档退避）。
+    """
+    from app.modules.audit.models import AuditEvent
+
+    rows = (
+        await session.execute(
+            select(AuditEvent.data["status"].astext)
+            .where(
+                AuditEvent.tenant_id == tenant_id,
+                AuditEvent.action == "opportunity.sync_scheduled",
+                AuditEvent.data["subscription_id"].astext == str(subscription_id),
+            )
+            .order_by(AuditEvent.seq.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    consecutive = 0
+    for status in rows:
+        if status == "succeeded":
+            break
+        consecutive += 1
+    return max(consecutive, 1)
+
+
 async def due_subscription_ids(
     session: AsyncSession, *, now: datetime | None = None
 ) -> list[UUID]:
@@ -431,6 +527,15 @@ async def run_due_subscriptions() -> int:
                         > now
                     ):
                         # 获锁后复查：另一个进程（或手动执行）刚刚跑过，不再重复计费。
+                        continue
+                    # 上一次被上游限流：按连续失败次数做指数退避，别在每个 tick 重复撞墙。
+                    backoff_until = await subscription_backoff_until(session, subscription)
+                    if backoff_until is not None and backoff_until > now:
+                        logger.info(
+                            "subscription %s rate limited, backoff until %s",
+                            subscription_id,
+                            backoff_until.isoformat(),
+                        )
                         continue
                     await run_subscription(session, get_keeprisk_adapter(), subscription)
                     executed += 1

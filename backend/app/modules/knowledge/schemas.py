@@ -4,6 +4,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.modules.projects.schemas import ReadinessSummary
+
 
 class KnowledgePackResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -71,6 +73,7 @@ class WorkspaceStage(BaseModel):
 
 class WorkspaceResponse(BaseModel):
     project_id: UUID
+    readiness: ReadinessSummary | None = None
     template_code: str | None
     format_code: str | None
     template_name: str | None

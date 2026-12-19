@@ -13,9 +13,12 @@ from app.core.permissions import has_permission
 from app.db.locks import advisory_lock
 from app.db.session import get_session
 from app.modules.audit.service import AuditService
+from app.modules.costs.metering import count_words, record_ai_usage
 from app.modules.generation.deps import get_llm_client
 from app.modules.identity.deps import require_all_permissions, require_permission
 from app.modules.identity.schemas import CurrentUser
+from app.modules.opportunities.models import Opportunity
+from app.modules.opportunities.repository import OpportunityRepository
 from app.modules.projects.commitments import list_commitments, snapshot_commitments
 from app.modules.projects.decision_card import (
     compute_decision_card,
@@ -102,6 +105,7 @@ from app.modules.projects.service import (
     update_project,
     upload_document,
 )
+from app.modules.quota.policy import enforce_ai_piece_limit, enforce_ai_word_limit
 from app.modules.tender.deps import get_ocr_provider
 from app.modules.tender.ocr import OcrProvider
 
@@ -170,6 +174,7 @@ async def post_project_status(
         project_id=project_id,
         new_status=body.status,
         reason=body.reason,
+        user_id=user.id,
     )
     await _audit(
         session,
@@ -187,7 +192,22 @@ async def get_projects(
     session: AsyncSession = Depends(get_session),
 ) -> list[ProjectResponse]:
     projects = await list_projects(session, user.tenant_id)
-    return [ProjectResponse.model_validate(project) for project in projects]
+    payloads = [ProjectResponse.model_validate(project) for project in projects]
+    # 行业标签来自来源商机：一次批量查，避免逐个项目 N+1。
+    opportunity_ids = [p.opportunity_id for p in projects if p.opportunity_id is not None]
+    if opportunity_ids:
+        rows = (
+            await session.execute(
+                OpportunityRepository(session, user.tenant_id)
+                .scoped(select(Opportunity.id, Opportunity.industry))
+                .where(Opportunity.id.in_(opportunity_ids))
+            )
+        ).all()
+        industry_by_id = {row[0]: list(row[1] or []) for row in rows}
+        for payload in payloads:
+            if payload.opportunity_id is not None:
+                payload.source_industry = industry_by_id.get(payload.opportunity_id, [])
+    return payloads
 
 
 @router.get("/{project_id}")
@@ -211,8 +231,20 @@ async def get_project_detail(
                 )
             ).scalars().all()
         )
+    project_payload = ProjectResponse.model_validate(project)
+    if project.opportunity_id is not None:
+        # 行业标签只存在于来源商机；项目表没有该列（不改迁移），这里按需派生。
+        opportunity = (
+            await session.execute(
+                OpportunityRepository(session, user.tenant_id)
+                .scoped(select(Opportunity))
+                .where(Opportunity.id == project.opportunity_id)
+            )
+        ).scalar_one_or_none()
+        if opportunity is not None:
+            project_payload.source_industry = list(opportunity.industry or [])
     return {
-        "project": ProjectResponse.model_validate(project),
+        "project": project_payload,
         "latest_constraint": ConstraintResponse.model_validate(constraint) if constraint else None,
         "documents": [DocumentResponse.model_validate(document) for document in documents],
         "scoring_item_count": scoring_item_count,
@@ -365,15 +397,15 @@ async def post_decision(
     return {"decision": decision, "qualifications": qualifications, "summary": summary}
 
 
-@router.get("/{project_id}/decision", response_model=DecisionResponse)
+@router.get("/{project_id}/decision", response_model=DecisionResponse | None)
 async def get_decision(
     project_id: UUID,
     user: CurrentUser = Depends(require_permission("project:read")),
     session: AsyncSession = Depends(get_session),
-) -> DecisionResponse:
+) -> DecisionResponse | None:
     project = await get_project(session, user.tenant_id, project_id)
     if not project.decision_status or not project.decision_json:
-        raise NotFoundError("决策记录不存在")
+        return None
     return DecisionResponse(
         status=project.decision_status,
         summary=str(project.decision_json.get("summary", "")),
@@ -491,6 +523,7 @@ async def post_responses_batch(
         response_ids=body.response_ids,
         status=body.response_status,
         note=body.response_note,
+        section_ref=body.section_ref,
         user_id=user.id,
     )
     await _audit(
@@ -498,7 +531,11 @@ async def post_responses_batch(
         user,
         "project.responses.batch",
         str(project_id),
-        {"count": updated, "status": body.response_status},
+        {
+            "count": updated,
+            "status": body.response_status,
+            "section_ref": body.section_ref,
+        },
     )
     data = await list_compliance_responses(session, user.tenant_id, project_id)
     return ComplianceResponseBatchResult(
@@ -1161,6 +1198,9 @@ async def post_policy_qa(
             "answer": "知识库中未找到与该问题相关的制度依据，不予生成回答（避免无据作答）。",
             "sources": [],
         }
+    if hasattr(session, "execute"):
+        await enforce_ai_piece_limit(session, user.tenant_id, amount=1)
+        await enforce_ai_word_limit(session, user.tenant_id, amount=0)
     context = "\n\n".join(
         f"[{index + 1}] {hit['title']}\n{str(hit['chunk'])[:600]}"
         for index, hit in enumerate(chunks)
@@ -1170,6 +1210,19 @@ async def post_policy_qa(
         "片段不足以回答时，明确说明知识库依据不足，不要编造。"
     )
     answer = await llm_client.complete(system=system, user=f"制度片段：\n{context}\n\n问题：{question}")
+    if hasattr(session, "add"):
+        await record_ai_usage(
+            session,
+            tenant_id=user.tenant_id,
+            project_id=project_id,
+            operation="policy_qa",
+            status="ok",
+            piece_count=1,
+            word_count=count_words(str(answer)),
+            model=getattr(llm_client, "model", None),
+            created_by=user.id,
+            commit=False,
+        )
     sources = [
         {
             "index": index + 1,

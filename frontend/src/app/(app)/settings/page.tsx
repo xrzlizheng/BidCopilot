@@ -10,6 +10,8 @@ import { useConfirm } from "@/components/confirm-dialog";
 import { Badge, Button, Card, ErrorState, Input, PageHeader, Select } from "@/components/ui";
 import { ApiError, apiFetch, logout } from "@/lib/api";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { formatDate, formatDateTime } from "@/lib/datetime";
+import { permissionLabel } from "@/lib/permission-labels";
 import { jumpToAnchor } from "@/lib/scroll-highlight";
 import type {
   ApiToken,
@@ -27,11 +29,27 @@ type MessageScope =
   | "tenantModel"
   | "channels"
   | "openApi";
+type ScopedMessageValue = { text: string; tone: "success" | "error" } | null;
 type SettingsTab = "account" | "models" | "decision" | "notify" | "openapi";
 
-function ScopedMessage({ text }: { text: string | null }) {
-  if (!text) return null;
-  return <div className="text-sm text-rose-600">{text}</div>;
+const WEBHOOK_EVENT_LABELS: Record<string, string> = {
+  "project.status.changed": "项目状态变更",
+  "submission_receipt.created": "交标回执已记录",
+  "compliance.hard_finding": "合规硬性问题",
+  "*": "全部事件",
+};
+
+function ScopedMessage({ message }: { message: ScopedMessageValue }) {
+  if (!message) return null;
+  return (
+    <div
+      className={
+        message.tone === "success" ? "text-sm text-emerald-700" : "text-sm text-rose-600"
+      }
+    >
+      {message.text}
+    </div>
+  );
 }
 
 export default function SettingsPage() {
@@ -50,7 +68,7 @@ export default function SettingsPage() {
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   // 提示按作用域分开：否则模型配置的报错会渲染进「修改密码」卡片（见 test-report-3 D7）
-  const [messages, setMessages] = useState<Record<MessageScope, string | null>>({
+  const [messages, setMessages] = useState<Record<MessageScope, ScopedMessageValue>>({
     password: null,
     modelPolicy: null,
     personalModel: null,
@@ -58,8 +76,15 @@ export default function SettingsPage() {
     channels: null,
     openApi: null,
   });
-  const setMessage = (scope: MessageScope, value: string | null) =>
-    setMessages((current) => ({ ...current, [scope]: value }));
+  const setMessage = (
+    scope: MessageScope,
+    value: string | null,
+    tone: "success" | "error" = "error",
+  ) =>
+    setMessages((current) => ({
+      ...current,
+      [scope]: value === null ? null : { text: value, tone },
+    }));
   const [pending, setPending] = useState(false);
   const [modelForms, setModelForms] = useState<
     Record<string, { base_url: string; model: string; enabled: boolean }>
@@ -117,7 +142,11 @@ export default function SettingsPage() {
         }),
       }),
     onSuccess: (row) => {
-      setMessage("tenantModel", `${row.purpose === "main" ? "主模型" : "判别模型"}配置已保存。`);
+      setMessage(
+        "tenantModel",
+        `${row.purpose === "main" ? "主模型" : "判别模型"}配置已保存。`,
+        "success",
+      );
       queryClient.invalidateQueries({ queryKey: ["model-configs"] });
       queryClient.invalidateQueries({ queryKey: ["ai-status"] });
     },
@@ -149,6 +178,7 @@ export default function SettingsPage() {
       setMessage(
         "personalModel",
         `${row.purpose === "main" ? "个人主模型" : "个人判别模型"}已保存，Key 只保留 last4。`,
+        "success",
       );
       setPersonalKeys((current) => ({ ...current, [row.purpose]: "" }));
       queryClient.invalidateQueries({ queryKey: ["personal-model-configs"] });
@@ -164,7 +194,7 @@ export default function SettingsPage() {
     mutationFn: (purpose: string) =>
       apiFetch(`/system/model-configs/personal/${purpose}`, { method: "DELETE" }),
     onSuccess: () => {
-      setMessage("personalModel", "个人模型 Key 已撤销。");
+      setMessage("personalModel", "个人模型 Key 已撤销。", "success");
       queryClient.invalidateQueries({ queryKey: ["personal-model-configs"] });
       queryClient.invalidateQueries({ queryKey: ["ai-status"] });
     },
@@ -181,7 +211,7 @@ export default function SettingsPage() {
         body: JSON.stringify({ allow_personal_key_for_enterprise_data: enabled }),
       }),
     onSuccess: () => {
-      setMessage("modelPolicy", "个人模型企业数据策略已保存。");
+      setMessage("modelPolicy", "个人模型企业数据策略已保存。", "success");
       queryClient.invalidateQueries({ queryKey: ["model-policy"] });
     },
     onError: (error) =>
@@ -203,7 +233,7 @@ export default function SettingsPage() {
         body: JSON.stringify(payload),
       }),
     onSuccess: () => {
-      setMessage("channels", "通知渠道已添加。");
+      setMessage("channels", "通知渠道已添加。", "success");
       setChannelForm({ kind: "wechat", target: "", label: "" });
       queryClient.invalidateQueries({ queryKey: ["notification-channels"] });
     },
@@ -217,7 +247,7 @@ export default function SettingsPage() {
     mutationFn: (channelId: string) =>
       apiFetch(`/notifications/channels/${channelId}`, { method: "DELETE" }),
     onSuccess: () => {
-      setMessage("channels", "通知渠道已删除。");
+      setMessage("channels", "通知渠道已删除。", "success");
       queryClient.invalidateQueries({ queryKey: ["notification-channels"] });
     },
     onError: (error) =>
@@ -252,7 +282,7 @@ export default function SettingsPage() {
   const revokeApiToken = useMutation({
     mutationFn: (tokenId: string) => apiFetch(`/api-tokens/${tokenId}`, { method: "DELETE" }),
     onSuccess: () => {
-      setMessage("openApi", "令牌已吊销。");
+      setMessage("openApi", "令牌已吊销。", "success");
       queryClient.invalidateQueries({ queryKey: ["api-tokens"] });
     },
     onError: (error) =>
@@ -291,7 +321,7 @@ export default function SettingsPage() {
   const deleteWebhook = useMutation({
     mutationFn: (endpointId: string) => apiFetch(`/webhooks/${endpointId}`, { method: "DELETE" }),
     onSuccess: () => {
-      setMessage("openApi", "Webhook 已删除。");
+      setMessage("openApi", "Webhook 已删除。", "success");
       setOpenDeliveries(null);
       queryClient.invalidateQueries({ queryKey: ["webhooks"] });
     },
@@ -491,7 +521,7 @@ export default function SettingsPage() {
               minLength={8}
               required
             />
-            <ScopedMessage text={messages.password} />
+            <ScopedMessage message={messages.password} />
             <Button type="submit" disabled={pending}>
               {pending ? "提交中…" : "修改密码"}
             </Button>
@@ -543,7 +573,7 @@ export default function SettingsPage() {
             保存策略
           </Button>
           <div className="mt-3">
-            <ScopedMessage text={messages.modelPolicy} />
+            <ScopedMessage message={messages.modelPolicy} />
           </div>
         </Card>
       ) : null}
@@ -560,7 +590,7 @@ export default function SettingsPage() {
             <Badge tone="amber">个人</Badge>
           </div>
           <div className="mt-3">
-            <ScopedMessage text={messages.personalModel} />
+            <ScopedMessage message={messages.personalModel} />
           </div>
           {personalModels.isLoading ? (
             <div className="mt-3 text-sm text-slate-500">加载中…</div>
@@ -689,7 +719,7 @@ export default function SettingsPage() {
             <Badge tone="cyan">租户级</Badge>
           </div>
           <div className="mt-3">
-            <ScopedMessage text={messages.tenantModel} />
+            <ScopedMessage message={messages.tenantModel} />
           </div>
           {models.isLoading ? (
             <div className="mt-3 text-sm text-slate-500">加载中…</div>
@@ -794,7 +824,7 @@ export default function SettingsPage() {
             )}
           </div>
           <div className="mt-3">
-            <ScopedMessage text={messages.channels} />
+            <ScopedMessage message={messages.channels} />
           </div>
           {channels.isLoading ? (
             <div className="mt-3 text-sm text-slate-500">加载中…</div>
@@ -810,6 +840,9 @@ export default function SettingsPage() {
                     <div className="flex items-center gap-2">
                       <Badge tone={row.kind === "wechat" ? "green" : "amber"}>
                         {row.kind === "wechat" ? "企业微信" : "邮件"}
+                      </Badge>
+                      <Badge tone={row.enabled ? "green" : "slate"}>
+                        {row.enabled ? "启用" : "停用"}
                       </Badge>
                       <span className="text-sm font-medium">{row.label || "未命名渠道"}</span>
                     </div>
@@ -913,7 +946,7 @@ export default function SettingsPage() {
               )}
             </div>
             <div className="mt-3">
-              <ScopedMessage text={messages.openApi} />
+              <ScopedMessage message={messages.openApi} />
             </div>
             {issuedToken ? (
               <div
@@ -956,18 +989,14 @@ export default function SettingsPage() {
                           {row.token_prefix}…
                         </code>
                         {row.expires_at ? (
-                          <Badge tone="slate">
-                            到期 {new Date(row.expires_at).toLocaleDateString("zh-CN")}
-                          </Badge>
+                          <Badge tone="slate">到期 {formatDate(row.expires_at)}</Badge>
                         ) : (
                           <Badge tone="amber">长期</Badge>
                         )}
                       </div>
                       <p className="mt-0.5 text-xs text-slate-500">
-                        范围：{row.scopes.join("、") || "—"} · 最近使用{" "}
-                        {row.last_used_at
-                          ? new Date(row.last_used_at).toLocaleString("zh-CN")
-                          : "从未"}
+                        范围：{row.scopes.map(permissionLabel).join("、") || "—"} · 最近使用{" "}
+                        {row.last_used_at ? formatDateTime(row.last_used_at) : "从未"}
                       </p>
                     </div>
                     <Button
@@ -1038,9 +1067,33 @@ export default function SettingsPage() {
               </Button>
             </form>
             <div className="mt-3">
-              <p className="text-xs text-slate-500">
-                勾选令牌可调用的接口范围（只列出你当前拥有的权限）：
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-slate-500">
+                  勾选令牌可调用的接口范围（只列出你当前拥有的权限），已选{" "}
+                  {tokenForm.scopes.length} 项：
+                </p>
+                <div className="flex items-center gap-3 text-xs">
+                  <button
+                    type="button"
+                    className="text-aurora-600 hover:underline"
+                    onClick={() =>
+                      setTokenForm((current) => ({
+                        ...current,
+                        scopes: (user?.permissions ?? []).filter((scope) => scope !== "*"),
+                      }))
+                    }
+                  >
+                    全选
+                  </button>
+                  <button
+                    type="button"
+                    className="text-slate-500 hover:underline"
+                    onClick={() => setTokenForm((current) => ({ ...current, scopes: [] }))}
+                  >
+                    清空
+                  </button>
+                </div>
+              </div>
               <div className="mt-2 max-h-44 overflow-y-auto rounded-xl border border-slate-200/70 bg-white/60 p-3">
                 <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
                   {(user?.permissions ?? [])
@@ -1126,7 +1179,9 @@ export default function SettingsPage() {
                           事件：
                           {row.events.map((event) => (
                             <Badge key={event} tone="slate" >
-                              <span className="mx-1">{event}</span>
+                              <span className="mx-1" title={event}>
+                                {WEBHOOK_EVENT_LABELS[event] ?? event}
+                              </span>
                             </Badge>
                           ))}
                         </p>
@@ -1182,8 +1237,7 @@ export default function SettingsPage() {
                                 </Badge>
                                 <span className="font-mono">{delivery.event}</span>
                                 <span>
-                                  {new Date(delivery.created_at).toLocaleString("zh-CN")} ·{" "}
-                                  {delivery.attempts} 次尝试
+                                  {formatDateTime(delivery.created_at)} · {delivery.attempts} 次尝试
                                   {delivery.response_code ? ` · HTTP ${delivery.response_code}` : ""}
                                 </span>
                                 {delivery.error ? (

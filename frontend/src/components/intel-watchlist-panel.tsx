@@ -8,6 +8,8 @@ import { Badge, Button, Card, EmptyState, Loading } from "@/components/ui";
 import { useConfirm } from "@/components/confirm-dialog";
 import { apiFetch } from "@/lib/api";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { formatDateTime } from "@/lib/datetime";
+import { intelStatusLabel, riskLevelLabel } from "@/lib/intel-status";
 
 type WatchItem = {
   id: string;
@@ -57,7 +59,7 @@ export function IntelWatchlistPanel({ companyName }: { companyName?: string | nu
     mutationFn: (id: string) =>
       apiFetch<{ status: string }>(`/company-intel/watchlist/${id}/run`, { method: "POST" }),
     onSuccess: (result) => {
-      setMessage(`检查完成：${result.status}`);
+      setMessage(`检查完成：${intelStatusLabel(result.status)}`);
       refresh();
     },
     onError: (error) => setMessage(error instanceof Error ? error.message : "检查失败"),
@@ -126,8 +128,9 @@ export function IntelWatchlistPanel({ companyName }: { companyName?: string | nu
                   {item.label || item.ent_name}
                 </p>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  {item.ent_name} · 检查 {item.last_checked_at?.slice(0, 16).replace("T", " ") || "未执行"}
-                  {risk ? ` · 风险 ${risk}` : ""}
+                  {item.ent_name} · 检查{" "}
+              {item.last_checked_at ? formatDateTime(item.last_checked_at) : "未执行"}
+                  {risk ? ` · 风险 ${riskLevelLabel(risk)}` : ""}
                 </p>
                 {item.last_error ? (
                   <p className="mt-0.5 text-xs text-rose-600">{item.last_error}</p>

@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { Badge, Button, Card, ErrorState, Input } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { PRICING_SOURCE_KEYS, pricingSourceLabel } from "@/lib/source-labels";
 
 // 契约冻结：GET/PUT /api/v1/system/pricing-settings。
 // cost_model 三率为 Decimal 字符串或 null（未校准）；labor_rates 为 岗位→日单价 字符串映射；
@@ -160,7 +161,10 @@ export function PricingCostSettings() {
                 <Badge tone="slate">
                   来源{" "}
                   {Object.entries(data.source ?? {})
-                    .map(([key, value]) => `${key}=${value}`)
+                    .map(
+                      ([key, value]) =>
+                        `${PRICING_SOURCE_KEYS[key] ?? key}：${pricingSourceLabel(value)}`,
+                    )
                     .join("，") || "未提供"}
                 </Badge>
                 {canWrite ? null : <Badge tone="amber">只读</Badge>}

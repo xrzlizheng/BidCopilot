@@ -38,6 +38,38 @@ def _json_bytes(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, indent=2, default=str).encode("utf-8")
 
 
+def _readme_text(project: Any, manifest: dict[str, Any]) -> str:
+    """证据包说明文件：让接手人不必猜每个 json 的用途。"""
+    lines = [
+        "# 投标证据包",
+        "",
+        f"- 项目：{project.name}",
+        f"- 项目编号：{project.code or '—'}",
+        f"- 生成时间：{manifest['generated_at']}",
+        f"- 模板：{manifest['project']['readiness_template']} "
+        f"(v{manifest['project']['readiness_template_version']})",
+        "",
+        "## 文件索引",
+        "",
+        "| 文件 | 用途 |",
+        "| --- | --- |",
+        "| README.md | 本说明与文件索引 |",
+        "| manifest.json | 证据包版本、项目信息、文件清单与导出说明 |",
+        "| decision-card.json | 投标决策卡快照；无决策记录时为 `{available: false}` |",
+        "| readiness.json | 交标就绪清单的完整投影（auto + manual 项） |",
+        "| responses.xlsx | 响应表/点对点应答的 Excel 版本 |",
+        "| compliance-report.json | 合规预检报告与 findings |",
+        "| ai-usage.json | 各章节的模型调用与 token 用量（不含正文） |",
+        "| audit-events.json | 本项目相关审计事件（最多 500 条） |",
+        "",
+        "## 说明",
+        "",
+    ]
+    lines.extend(f"- {note}" for note in manifest.get("notes") or [])
+    lines.append("")
+    return "\n".join(lines)
+
+
 def _finding_dict(finding: Finding) -> dict[str, Any]:
     return {
         "id": str(finding.id),
@@ -184,6 +216,7 @@ async def build_evidence_pack(
             "readiness_template_version": template["version"],
         },
         "contents": [
+            "README.md",
             "manifest.json",
             "decision-card.json",
             "readiness.json",
@@ -200,7 +233,9 @@ async def build_evidence_pack(
     }
 
     buffer = BytesIO()
+    readme = _readme_text(project, manifest)
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("README.md", readme.encode("utf-8"))
         archive.writestr("manifest.json", _json_bytes(manifest))
         archive.writestr(
             "decision-card.json",

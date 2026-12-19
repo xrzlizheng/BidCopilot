@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { Badge, Button, Card, Input, Loading, PageHeader } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
@@ -48,6 +48,11 @@ type TenderResult = {
   disclaimer: string;
 };
 
+const TENDER_LEVEL_LABELS: Record<string, string> = {
+  high: "高",
+  medium: "中",
+};
+
 /**
  * 招标文件体检（买方侧独立工具）。
  *
@@ -60,16 +65,37 @@ export default function FileCheckPage() {
   const [file, setFile] = useState<File | null>(null);
   const [province, setProvince] = useState("");
   const [loading, setLoading] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
+  const [tenderError, setTenderError] = useState<string | null>(null);
   const [tender, setTender] = useState<TenderResult | null>(null);
   const [bidFile, setBidFile] = useState<File | null>(null);
   const [bidLoading, setBidLoading] = useState(false);
+  const [anbiaoError, setAnbiaoError] = useState<string | null>(null);
   const [anbiao, setAnbiao] = useState<AnbiaoResult | null>(null);
+
+  useEffect(() => {
+    if (!tender) return;
+    const timer = window.setTimeout(() => {
+      const target = document.getElementById("tender-check-result");
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+      target?.focus({ preventScroll: true });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [tender]);
+
+  useEffect(() => {
+    if (!anbiao) return;
+    const timer = window.setTimeout(() => {
+      const target = document.getElementById("anbiao-check-result");
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+      target?.focus({ preventScroll: true });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [anbiao]);
 
   async function runTender() {
     if (!file) return;
     setLoading(true);
-    setMessage(null);
+    setTenderError(null);
     setTender(null);
     try {
       const data = new FormData();
@@ -81,7 +107,7 @@ export default function FileCheckPage() {
       });
       setTender(result);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "体检失败");
+      setTenderError(error instanceof Error ? error.message : "体检失败");
     } finally {
       setLoading(false);
     }
@@ -90,7 +116,7 @@ export default function FileCheckPage() {
   async function runAnbiao() {
     if (!bidFile) return;
     setBidLoading(true);
-    setMessage(null);
+    setAnbiaoError(null);
     setAnbiao(null);
     try {
       const data = new FormData();
@@ -101,7 +127,7 @@ export default function FileCheckPage() {
       });
       setAnbiao(result);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "暗标自查失败");
+      setAnbiaoError(error instanceof Error ? error.message : "暗标自查失败");
     } finally {
       setBidLoading(false);
     }
@@ -124,7 +150,6 @@ export default function FileCheckPage() {
         </p>
       </Card>
 
-      {message ? <p className="mb-3 text-xs text-rose-600">{message}</p> : null}
       {loading ? <Loading /> : null}
 
       <div className="space-y-4">
@@ -156,6 +181,11 @@ export default function FileCheckPage() {
               {loading ? "体检中…" : "开始体检"}
             </Button>
           </div>
+          {tenderError ? (
+            <p role="alert" className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              {tenderError}
+            </p>
+          ) : null}
         </Card>
 
         <Card className="border-rose-200 bg-rose-50/40 p-5">
@@ -183,9 +213,14 @@ export default function FileCheckPage() {
               {bidLoading ? "自查中…" : "开始暗标自查"}
             </Button>
           </div>
+          {anbiaoError ? (
+            <p role="alert" className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              {anbiaoError}
+            </p>
+          ) : null}
           {bidLoading ? <Loading /> : null}
           {anbiao ? (
-            <div className="mt-4">
+            <div id="anbiao-check-result" tabIndex={-1} className="mt-4 scroll-mt-4">
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                 <Badge tone="slate">{anbiao.filename}</Badge>
                 <Badge tone={anbiao.summary.hard ? "rose" : "green"}>
@@ -226,7 +261,7 @@ export default function FileCheckPage() {
         </Card>
 
         {tender ? (
-          <Card className="p-5">
+          <Card id="tender-check-result" tabIndex={-1} className="scroll-mt-4 p-5">
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
               <Badge tone="slate">{tender.filename}</Badge>
               {tender.province ? <Badge tone="blue">{tender.province}</Badge> : null}
@@ -248,7 +283,7 @@ export default function FileCheckPage() {
                   >
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <Badge tone={finding.level === "high" ? "rose" : "amber"}>
-                        {finding.level}
+                        {TENDER_LEVEL_LABELS[finding.level] ?? finding.level}
                       </Badge>
                       <span className="font-medium text-slate-800">{finding.title}</span>
                       <span className="text-slate-400">{finding.rule_id}</span>

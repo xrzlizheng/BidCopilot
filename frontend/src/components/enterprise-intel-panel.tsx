@@ -4,14 +4,18 @@ import { useEffect, useState } from "react";
 
 import { Badge, Button, Card } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
+import { formatErrorCode } from "@/lib/error-labels";
+import {
+  formatIntelWarning,
+  intelSectionStatusLabel,
+  intelSectionTitle,
+  intelStatusLabel,
+  intelStatusTone,
+  riskLevelLabel,
+  type IntelStatus,
+} from "@/lib/intel-status";
 
-export type IntelStatus =
-  | "ok"
-  | "empty"
-  | "unavailable"
-  | "rate_limited"
-  | "unauthorized"
-  | "contract_error";
+export type { IntelStatus } from "@/lib/intel-status";
 
 export interface IntelErrorPayload {
   code: string;
@@ -73,17 +77,10 @@ function text(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
-function statusTone(status: IntelStatus): "green" | "slate" | "amber" | "rose" {
-  if (status === "ok") return "green";
-  if (status === "empty") return "slate";
-  if (status === "rate_limited" || status === "unauthorized") return "amber";
-  return "rose";
-}
-
 export function EnterpriseIntelPanel({
   companyName,
   title = "企业工商自检",
-  description = "核验本企业工商信息、信用与关联关系；按次计费，状态原样展示，缓存或空结果不计费。",
+  description = "核验本企业工商信息、信用与关联关系；按次计费，状态以中文展示，缓存或空结果不计费。",
 }: {
   companyName?: string | null;
   title?: string;
@@ -173,7 +170,7 @@ export function EnterpriseIntelPanel({
       {result ? (
         <div className="mt-4 space-y-3">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-            <Badge tone={statusTone(result.status)}>{result.status}</Badge>
+            <Badge tone={intelStatusTone(result.status)}>{intelStatusLabel(result.status)}</Badge>
             <span>{KIND_LABEL[kind]}</span>
             <span>· 计费 {result.charged ? "是" : "否"}</span>
             <span>· 接口调用 {result.api_calls} 次</span>
@@ -183,12 +180,13 @@ export function EnterpriseIntelPanel({
 
           {result.error ? (
             <p className="rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">
-              {result.error.code}：{result.error.message}
+              {formatErrorCode(result.error.code)}：{result.error.message}
             </p>
           ) : null}
           {result.warnings.length > 0 ? (
             <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-700">
-              {result.warnings.length} 个分节未成功：{result.warnings.map((item) => item.code).join("、")}
+              {result.warnings.length} 个分节未成功：
+              {result.warnings.map((item) => formatIntelWarning(item)).join("、")}
             </p>
           ) : null}
 
@@ -234,16 +232,16 @@ export function EnterpriseIntelPanel({
           ) : kind === "due" && riskSummary ? (
             <div className="space-y-2">
               <p className="text-xs text-slate-600">
-                风险等级 {text(riskSummary.overall_level)} · 红 {text(riskSummary.red_count)} · 黄{" "}
+                风险等级 {riskLevelLabel(riskSummary.overall_level)} · 红 {text(riskSummary.red_count)} · 黄{" "}
                 {text(riskSummary.yellow_count)}
               </p>
               <ul className="space-y-1 text-xs text-slate-700">
                 {sections.map((item, index) => (
                   <li key={`${text(item.key)}-${index}`} className="flex gap-2">
                     <Badge tone={item.status === "ok" ? "green" : "amber"}>
-                      {text(item.status)}
+                      {intelSectionStatusLabel(String(item.status))}
                     </Badge>
-                    <span className="font-medium">{text(item.title)}</span>
+                    <span className="font-medium">{intelSectionTitle(item.title, item.key)}</span>
                     <span className="text-slate-500">{text(asRecord(item.digest)?.summary)}</span>
                     {item.cached ? <span className="text-slate-400">缓存</span> : null}
                   </li>
@@ -254,7 +252,9 @@ export function EnterpriseIntelPanel({
             <ul className="space-y-1 text-xs text-slate-700">
               {sections.map((item, index) => (
                 <li key={`${text(item.key)}-${index}`} className="flex gap-2">
-                  <span className="w-40 shrink-0 font-medium">{text(item.title)}</span>
+                  <span className="w-40 shrink-0 font-medium">
+                    {intelSectionTitle(item.title, item.key)}
+                  </span>
                   <span className="text-slate-500">{text(asRecord(item.digest)?.summary)}</span>
                 </li>
               ))}

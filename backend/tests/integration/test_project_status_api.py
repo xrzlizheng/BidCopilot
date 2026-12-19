@@ -197,3 +197,83 @@ async def test_decision_card_snapshots_enterprise_scale() -> None:
             assert scale.get("is_sme") is False
     finally:
         await cleanup_tenants([tenant_id])
+
+
+@pytest.mark.integration
+async def test_status_transition_cancelled_is_terminal_and_requires_reason() -> None:
+    """在投项目可标记为已取消（流标/弃标），原因必填且终态不可直接激活。"""
+    tenant_id, _, email = await seed_tenant_user("status-cancelled")
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = await login(client, email)
+            project = await client.post(
+                "/api/v1/projects", json={"name": "取消投标项目"}, headers=headers
+            )
+            project_id = project.json()["id"]
+
+            missing = await client.post(
+                f"/api/v1/projects/{project_id}/status",
+                json={"status": "cancelled"},
+                headers=headers,
+            )
+            assert missing.status_code == 422, missing.text
+
+            cancelled = await client.post(
+                f"/api/v1/projects/{project_id}/status",
+                json={"status": "cancelled", "reason": "采购人终止招标"},
+                headers=headers,
+            )
+            assert cancelled.status_code == 200, cancelled.text
+            assert cancelled.json()["status"] == "cancelled"
+
+            reopen = await client.post(
+                f"/api/v1/projects/{project_id}/status",
+                json={"status": "active"},
+                headers=headers,
+            )
+            assert reopen.status_code == 422, reopen.text
+    finally:
+        await cleanup_tenants([tenant_id])
+
+
+@pytest.mark.integration
+async def test_project_patch_updates_and_clears_metadata_fields() -> None:
+    """立项后编辑采购人、项目编号与内部截标时间，传 null 可显式清空而不抹掉其他字段。"""
+    tenant_id, _, email = await seed_tenant_user("project-patch-meta")
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = await login(client, email)
+            created = await client.post(
+                "/api/v1/projects",
+                json={"name": "可编辑项目", "code": "CODE-01", "buyer": "初始采购人"},
+                headers=headers,
+            )
+            assert created.status_code == 201, created.text
+            project_id = created.json()["id"]
+
+            updated = await client.patch(
+                f"/api/v1/projects/{project_id}",
+                json={
+                    "buyer": "市卫健委",
+                    "internal_deadline": "2099-05-01T10:00:00Z",
+                },
+                headers=headers,
+            )
+            assert updated.status_code == 200, updated.text
+            body = updated.json()
+            assert body["buyer"] == "市卫健委"
+            assert body["code"] == "CODE-01"
+            assert body["internal_deadline"].startswith("2099-05-01")
+
+            cleared = await client.patch(
+                f"/api/v1/projects/{project_id}",
+                json={"code": None, "internal_deadline": None},
+                headers=headers,
+            )
+            assert cleared.status_code == 200, cleared.text
+            cleared_body = cleared.json()
+            assert cleared_body["code"] is None
+            assert cleared_body["internal_deadline"] is None
+            assert cleared_body["buyer"] == "市卫健委"
+    finally:
+        await cleanup_tenants([tenant_id])

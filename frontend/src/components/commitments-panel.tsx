@@ -5,6 +5,7 @@ import { useState } from "react";
 
 import { Badge, Button, Card, ErrorState, Input } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
+import { commitmentSourceLabel } from "@/lib/source-labels";
 
 type Commitment = {
   id: string;
@@ -100,8 +101,9 @@ export function CommitmentsPanel({ projectId }: { projectId: string }) {
           {rows.map((row) => (
             <div key={row.id} className="rounded-lg border border-slate-200 px-3 py-2 text-sm">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-medium">{KIND_LABELS[row.kind] ?? row.kind}：{row.label}</span>
-                <Badge tone="slate">{row.source}</Badge>
+                {/* 后端 label 已含类型词（投标报价 / 拟派人员：张三），不再拼类型前缀，避免「报价：投标报价」。 */}
+                <span className="font-medium">{row.label || KIND_LABELS[row.kind] || row.kind}</span>
+                <Badge tone="slate">{commitmentSourceLabel(row.source)}</Badge>
               </div>
               <p className="mt-1 text-slate-600">{row.value_text}</p>
             </div>
@@ -109,7 +111,7 @@ export function CommitmentsPanel({ projectId }: { projectId: string }) {
         </div>
       ) : (
         <p className="mt-3 text-sm text-slate-500">
-          尚未沉淀投标承诺。点上方「从项目提取承诺」，系统会把报价、工期、质保、人员等承诺固化下来，合同审查时自动对照。
+          尚未沉淀投标承诺。点上方「生成承诺快照」，系统会把报价、工期、质保、人员等承诺固化下来，合同审查时自动对照。
         </p>
       )}
     </Card>

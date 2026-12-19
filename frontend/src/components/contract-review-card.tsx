@@ -68,7 +68,9 @@ function badgeToneForConfidence(value: number | null): "green" | "amber" | "slat
 
 export function ContractReviewCard({ projectId }: { projectId: string }) {
   const user = useAuthStore((state) => state.user);
-  const canWrite = hasPermission(user?.permissions, "project:write");
+  const canWrite =
+    hasPermission(user?.permissions, "project:write") ||
+    hasPermission(user?.permissions, "compliance:review");
   const canExport = hasPermission(user?.permissions, "compliance:export");
   const queryClient = useQueryClient();
 
@@ -406,9 +408,14 @@ export function ContractReviewCard({ projectId }: { projectId: string }) {
                   <Badge tone={KIND_LABELS[finding.kind] ? (SEVERITY_TONES[finding.severity] ?? "slate") : "slate"}>
                     {KIND_LABELS[finding.kind] ?? finding.kind}
                   </Badge>
-                  <span className="text-xs text-slate-400">
-                    {finding.rule_id ?? finding.source}
-                  </span>
+                  {finding.rule_id ? (
+                    <span className="text-xs text-slate-400">{finding.rule_id}</span>
+                  ) : !finding.detection_method ? (
+                    // 旧数据没有 detection_method：用中文来源兜底；有徽标时不重复显示来源。
+                    <span className="text-xs text-slate-400">
+                      {DETECTION_LABELS[finding.source] ?? finding.source}
+                    </span>
+                  ) : null}
                   {finding.detection_method ? (
                     <Badge tone="slate">{DETECTION_LABELS[finding.detection_method] ?? finding.detection_method}</Badge>
                   ) : null}

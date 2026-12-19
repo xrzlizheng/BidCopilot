@@ -7,6 +7,7 @@ import { ShieldCheck, SlidersHorizontal } from "lucide-react";
 import { Badge, Button, Card, Loading, PageHeader, Select } from "@/components/ui";
 import { ApiError, apiFetch } from "@/lib/api";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { complianceRuleTypeLabel } from "@/lib/compliance-labels";
 import type { CompliancePolicy } from "@/lib/types";
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -107,7 +108,9 @@ export default function PoliciesPage() {
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-medium text-slate-800">{row.name}</span>
-                          <Badge tone={row.type === "HARD" ? "rose" : "amber"}>{row.type}</Badge>
+                          <Badge tone={row.type === "HARD" ? "rose" : "amber"}>
+                            {complianceRuleTypeLabel(row.type)}
+                          </Badge>
                           <code className="text-[10px] text-slate-400">{row.rule_id}</code>
                         </div>
                         <p className="mt-0.5 text-[11px] text-slate-500">

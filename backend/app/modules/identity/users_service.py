@@ -82,7 +82,7 @@ def _normalize_roles(codes: list[str], roles: dict[str, Role]) -> list[str]:
     normalized: list[str] = []
     for code in codes:
         if code not in roles:
-            raise ValidationAppError(f"role is not assignable: {code}")
+            raise ValidationAppError(f"角色不可分配：{code}")
         if code not in normalized:
             normalized.append(code)
     if not normalized:
@@ -292,9 +292,9 @@ async def set_role_assignments(
     for item in body.assignments:
         role = roles.get(item.role_code)
         if role is None:
-            raise ValidationAppError(f"role is not assignable: {item.role_code}")
+            raise ValidationAppError(f"角色不可分配：{item.role_code}")
         if item.scope_type not in role.scope_types:
-            raise ValidationAppError(f"role {role.code} 不支持 {item.scope_type} 作用域")
+            raise ValidationAppError(f"角色 {role.code} 不支持 {item.scope_type} 作用域")
         for permission in role.permissions:
             if not has_permission(actor.permissions, permission):
                 raise ForbiddenError(f"不能分配超出自身能力的角色: {role.code}")
@@ -399,35 +399,36 @@ async def list_users(session: AsyncSession, tenant_id: UUID) -> list[TenantUserR
 async def create_user(
     session: AsyncSession, actor: CurrentUser, body: UserCreateRequest
 ) -> TenantUserResponse:
-    from app.modules.quota.policy import enforce_seat_limit
+    from app.modules.quota.policy import enforce_seat_limit, seat_creation_guard
 
     display_name = body.display_name.strip()
     if not display_name:
         raise ValidationAppError("姓名不能为空")
     tenant_id = actor.tenant_id
-    await enforce_seat_limit(session, tenant_id)
     roles = await _assignable_roles(session, tenant_id, create_missing=True)
     role_codes = _normalize_roles(body.role_codes, roles)
     _ensure_role_ceiling(actor, role_codes, roles)
     email = body.email.strip().lower()
-    existing = (
-        await session.execute(select(User.id).where(User.email == email))
-    ).scalar_one_or_none()
-    if existing is not None:
-        raise ConflictError("邮箱已被使用")
-    user = User(
-        tenant_id=tenant_id,
-        email=email,
-        password_hash=hash_password(body.password),
-        display_name=display_name,
-        status="active",
-    )
-    session.add(user)
-    try:
-        await session.flush()
-    except IntegrityError as exc:
-        await session.rollback()
-        raise ConflictError("邮箱已被使用") from exc
+    async with seat_creation_guard(session, tenant_id):
+        await enforce_seat_limit(session, tenant_id)
+        existing = (
+            await session.execute(select(User.id).where(User.email == email))
+        ).scalar_one_or_none()
+        if existing is not None:
+            raise ConflictError("邮箱已被使用")
+        user = User(
+            tenant_id=tenant_id,
+            email=email,
+            password_hash=hash_password(body.password),
+            display_name=display_name,
+            status="active",
+        )
+        session.add(user)
+        try:
+            await session.flush()
+        except IntegrityError as exc:
+            await session.rollback()
+            raise ConflictError("邮箱已被使用") from exc
     for code in role_codes:
         session.add(
             UserRole(
@@ -499,15 +500,22 @@ async def update_user(
         user.display_name = display_name
     security_changed = body.password is not None
     if body.status is not None and body.status != user.status:
-        user.status = body.status
-        security_changed = True
         if body.status == "disabled":
+            user.status = body.status
+            security_changed = True
             await orphan_personal_resources(session, tenant_id, user.id)
         elif body.status == "active":
-            from app.modules.quota.policy import enforce_seat_limit
+            from app.modules.quota.policy import enforce_seat_limit, seat_creation_guard
 
-            await enforce_seat_limit(session, tenant_id)
+            async with seat_creation_guard(session, tenant_id):
+                await enforce_seat_limit(session, tenant_id)
+                user.status = body.status
+                await session.flush()
+            security_changed = True
             await restore_personal_resources(session, tenant_id, user.id)
+        else:
+            user.status = body.status
+            security_changed = True
     if body.password is not None:
         user.password_hash = hash_password(body.password)
     if new_codes is not None:

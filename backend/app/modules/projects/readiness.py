@@ -27,6 +27,18 @@ class ReadinessRepository(TenantRepository[ProjectReadinessItem]):
     model = ProjectReadinessItem
 
 
+class _Reports(TenantRepository[ComplianceReport]):
+    model = ComplianceReport
+
+
+class _Findings(TenantRepository[Finding]):
+    model = Finding
+
+
+class _Responses(TenantRepository[ComplianceResponse]):
+    model = ComplianceResponse
+
+
 def list_templates() -> list[dict[str, Any]]:
     templates: list[dict[str, Any]] = []
     for path in sorted(TEMPLATE_DIR.glob("*.json")):
@@ -56,8 +68,7 @@ def get_template(code: str) -> dict[str, Any]:
     return template
 
 
-def _due_at(project: Any, offset_days: Any) -> datetime | None:
-    base = project.internal_deadline or project.bid_deadline
+def _calc_due_at(base: datetime | None, offset_days: Any) -> datetime | None:
     if base is None:
         return None
     try:
@@ -65,6 +76,63 @@ def _due_at(project: Any, offset_days: Any) -> datetime | None:
     except (TypeError, ValueError):
         days = 0
     return base + timedelta(days=days)
+
+
+def _due_at(project: Any, offset_days: Any) -> datetime | None:
+    return _calc_due_at(project.internal_deadline or project.bid_deadline, offset_days)
+
+
+def _same_instant(a: datetime | None, b: datetime | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return abs((a - b).total_seconds()) < 1
+
+
+async def sync_readiness_due_dates(
+    session: AsyncSession,
+    project: Any,
+    *,
+    previous_bid_deadline: datetime | None,
+    previous_internal_deadline: datetime | None,
+) -> int:
+    """项目投标截止/内部截止变化后，同步更新未手工覆盖的交标自查截止时间。"""
+    old_base = previous_internal_deadline or previous_bid_deadline
+    new_base = project.internal_deadline or project.bid_deadline
+    if _same_instant(old_base, new_base):
+        return 0
+    repo = ReadinessRepository(session, project.tenant_id)
+    items = list(
+        (
+            await session.execute(
+                repo.scoped(
+                    select(ProjectReadinessItem).where(
+                        ProjectReadinessItem.project_id == project.id
+                    )
+                )
+            )
+        ).scalars()
+    )
+    if not items:
+        return 0
+    code = project.readiness_template_code or DEFAULT_TEMPLATE
+    template = get_template(code)
+    offsets = {
+        str(row["item_key"]): row.get("due_offset_days")
+        for row in template.get("items") or []
+    }
+    updated = 0
+    for item in items:
+        if item.item_key not in offsets:
+            continue
+        offset = offsets[item.item_key]
+        expected_old = _calc_due_at(old_base, offset)
+        # 仅当此前为空或仍等于旧基准派生的默认截止日时才重算，保留人工改过的值。
+        if item.due_at is None or (
+            expected_old is not None and _same_instant(item.due_at, expected_old)
+        ):
+            item.due_at = _calc_due_at(new_base, offset)
+            updated += 1
+    return updated
 
 
 async def ensure_readiness(
@@ -136,11 +204,8 @@ async def ensure_readiness(
 async def _latest_report(session: AsyncSession, tenant_id: UUID, project_id: UUID) -> Any:
     return (
         await session.execute(
-            select(ComplianceReport)
-            .where(
-                ComplianceReport.tenant_id == tenant_id,
-                ComplianceReport.project_id == project_id,
-            )
+            _Reports(session, tenant_id).scoped(select(ComplianceReport))
+            .where(ComplianceReport.project_id == project_id)
             .order_by(ComplianceReport.created_at.desc())
             .limit(1)
         )
@@ -157,8 +222,7 @@ async def _response_state(
     rows = list(
         (
             await session.execute(
-                select(ComplianceResponse).where(
-                    ComplianceResponse.tenant_id == tenant_id,
+                _Responses(session, tenant_id).scoped(select(ComplianceResponse)).where(
                     ComplianceResponse.project_id == project_id,
                     ComplianceResponse.constraint_id == constraint.id,
                 )
@@ -184,6 +248,23 @@ async def refresh_auto_items(
     project_id: UUID,
 ) -> list[ProjectReadinessItem]:
     await get_project(session, tenant_id, project_id)
+    items = await _evaluated_items(session, tenant_id, project_id)
+    if items:
+        await session.commit()
+    return items
+
+
+async def workspace_readiness(
+    session: AsyncSession, tenant_id: UUID, project_id: UUID
+) -> dict[str, Any] | None:
+    """只读计算已有清单，不选定模板、不写同步时间、不提交调用方事务。"""
+    items = await _evaluated_items(session, tenant_id, project_id, preview=True)
+    return readiness_summary(items) if items else None
+
+
+async def _evaluated_items(
+    session: AsyncSession, tenant_id: UUID, project_id: UUID, *, preview: bool = False
+) -> list[ProjectReadinessItem]:
     repo = ReadinessRepository(session, tenant_id)
     items = list(
         (
@@ -204,9 +285,9 @@ async def refresh_auto_items(
         rows = list(
             (
                 await session.execute(
-                    select(Finding).where(
-                        Finding.tenant_id == tenant_id,
+                    _Findings(session, tenant_id).scoped(select(Finding)).where(
                         Finding.report_id == report.id,
+                        Finding.status == "open",
                     )
                 )
             ).scalars()
@@ -215,6 +296,10 @@ async def refresh_auto_items(
     total, unresolved, unlinked = await _response_state(session, tenant_id, project_id)
     now = datetime.now(UTC)
 
+    if preview:
+        # 仅复制统计所需字段；不能修改 session 管理的行，后续查询可能触发自动 flush。
+        items = [ProjectReadinessItem(status=i.status, source_type=i.source_type,
+                                     rule_id=i.rule_id, is_blocking=i.is_blocking) for i in items]
     for item in items:
         if item.source_type != "auto":
             continue
@@ -240,7 +325,6 @@ async def refresh_auto_items(
             item.source_state = "fresh"
             item.finding_id = finding.id if finding is not None else None
         item.synced_at = now
-    await session.commit()
     return items
 
 
@@ -274,7 +358,7 @@ def _serialize(item: ProjectReadinessItem) -> dict[str, Any]:
     }
 
 
-def readiness_payload(project: Any, template: dict[str, Any], items: list[ProjectReadinessItem]) -> dict[str, Any]:
+def readiness_summary(items: list[ProjectReadinessItem]) -> dict[str, Any]:
     counts = {status: 0 for status in READINESS_STATUSES}
     for item in items:
         counts[item.status] = counts.get(item.status, 0) + 1
@@ -284,6 +368,15 @@ def readiness_payload(project: Any, template: dict[str, Any], items: list[Projec
         if item.is_blocking and item.status in {"pending", "blocked"}
     )
     settled = counts["done"] + counts["not_applicable"] + counts["waived"]
+    return {
+        "total": len(items),
+        **counts,
+        "blocking_open": blocking_open,
+        "completion_rate": round(settled / len(items), 3) if items else 0.0,
+    }
+
+
+def readiness_payload(project: Any, template: dict[str, Any], items: list[ProjectReadinessItem]) -> dict[str, Any]:
     return {
         "template": {
             "code": template["code"],
@@ -296,16 +389,7 @@ def readiness_payload(project: Any, template: dict[str, Any], items: list[Projec
         if project.internal_deadline
         else None,
         "items": [_serialize(item) for item in items],
-        "summary": {
-            "total": len(items),
-            "done": counts["done"],
-            "blocked": counts["blocked"],
-            "pending": counts["pending"],
-            "not_applicable": counts["not_applicable"],
-            "waived": counts["waived"],
-            "blocking_open": blocking_open,
-            "completion_rate": round(settled / len(items), 3) if items else 0.0,
-        },
+        "summary": readiness_summary(items),
     }
 
 

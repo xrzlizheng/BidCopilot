@@ -83,7 +83,7 @@ describe("OpportunityMatchPanel", () => {
     expect(screen.getByText("命中 关键词")).toBeInTheDocument();
     expect(screen.getByText("命中 企业资质")).toBeInTheDocument();
     expect(screen.getByText(/启发式规则打分/)).toBeInTheDocument();
-    expect(screen.getByText(/已自动立项/)).toBeInTheDocument();
+    expect(screen.getByText(/已关联项目/)).toBeInTheDocument();
   });
 
   it("recomputes through POST and replaces the displayed match", async () => {
@@ -106,6 +106,19 @@ describe("OpportunityMatchPanel", () => {
     expect(screen.getByText("具有信息系统集成及服务资质二级及以上")).toBeInTheDocument();
     expect(screen.getByText("企业资质库未找到匹配项")).toBeInTheDocument();
     expect(screen.getByText("缺失")).toBeInTheDocument();
+    // 资格未确认时给出可执行路径（补录资质 / 上传招标文件解析）
+    expect(screen.getByRole("link", { name: "补录企业资质" })).toHaveAttribute("href", "/assets");
+  });
+
+  it("links to the auto-created project so users can upload the tender there", async () => {
+    vi.mocked(apiFetch).mockResolvedValue({
+      ...MATCH_WITH_GAP,
+      project_id: "p-123",
+    });
+    renderPanel();
+    await screen.findByText("资格缺口");
+    const link = screen.getByRole("link", { name: /到该项目上传招标文件/ });
+    expect(link).toHaveAttribute("href", "/projects/p-123");
   });
 
   it("offers a manual recompute when no persisted match exists", async () => {
@@ -117,6 +130,8 @@ describe("OpportunityMatchPanel", () => {
     await screen.findByText("尚未计算");
     fireEvent.click(screen.getByRole("button", { name: /立即计算匹配/ }));
     await screen.findByText(/88/);
+    // 重算成功要有反馈，否则用户只看到数字变化会怀疑没生效
+    expect(await screen.findByText(/已按当前订阅与资格重新计算/)).toBeInTheDocument();
   });
 
   it("renders compact badges for opportunity cards", () => {

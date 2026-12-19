@@ -5,6 +5,8 @@ import { useState } from "react";
 
 import { Badge, Button, Card, ErrorState, Input } from "@/components/ui";
 import { ApiError, apiFetch } from "@/lib/api";
+import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { buyerMatchModeLabel, decisionStatusLabel } from "@/lib/bid-status-labels";
 import type { DecisionCard, DecisionEvidence } from "@/lib/types";
 
 const STATUS_TONE: Record<string, "green" | "amber" | "rose" | "slate"> = {
@@ -13,10 +15,11 @@ const STATUS_TONE: Record<string, "green" | "amber" | "rose" | "slate"> = {
   "No-Go": "rose",
   insufficient_data: "slate",
 };
+const HUMAN_DECISION_STATUSES = new Set(["Go", "Conditional Go", "No-Go"]);
 
 function displayStatus(value: string): string {
   if (value === "insufficient_data") return "数据不足";
-  return value;
+  return decisionStatusLabel(value);
 }
 
 function numberOrNull(value: string): number | null {
@@ -44,6 +47,20 @@ const METRIC_LABELS: Record<string, string> = {
   position: "价格位置",
 };
 
+// 证据来源表名：中文可读，同时保留原始表名便于回溯。
+const SOURCE_LABELS: Record<string, string> = {
+  award_records: "历史中标记录",
+  opportunities: "商机库",
+  opportunity_buyer_intel: "采购人中标情报",
+  bid_projects: "投标项目",
+  tender_constraints: "招标约束",
+};
+
+function sourceLabel(source: string): string {
+  const label = SOURCE_LABELS[source];
+  return label ? `${label}（${source}）` : source;
+}
+
 function formatMetric(key: string, value: unknown): string {
   if (value === null || value === undefined) return "—";
   if (key === "win_rate" && typeof value === "number") return `${(value * 100).toFixed(1)}%`;
@@ -53,6 +70,7 @@ function formatMetric(key: string, value: unknown): string {
 
 function EvidencePanel({ evidence }: { evidence: DecisionEvidence }) {
   const scoredCount = evidence.items.filter((item) => item.scored).length;
+
   return (
     <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -63,7 +81,7 @@ function EvidencePanel({ evidence }: { evidence: DecisionEvidence }) {
           </Badge>
           <Badge tone="slate">时间窗 {evidence.window_days} 天</Badge>
           <Badge tone={evidence.buyer_match_mode === "exact" ? "cyan" : "amber"}>
-            采购人匹配 {evidence.buyer_match_mode}
+            采购人匹配 {buyerMatchModeLabel(evidence.buyer_match_mode)}
           </Badge>
         </div>
         <span className="text-xs text-slate-500">只读聚合，不写库、不消耗计量</span>
@@ -100,7 +118,7 @@ function EvidencePanel({ evidence }: { evidence: DecisionEvidence }) {
                     key={source}
                     className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-500"
                   >
-                    {source}
+                    {sourceLabel(source)}
                   </span>
                 ))}
               </div>
@@ -147,13 +165,17 @@ function EvidencePanel({ evidence }: { evidence: DecisionEvidence }) {
   );
 }
 
-export function DecisionCardPanel({ projectId }: { projectId: string }) {
+export function DecisionCardPanel({ projectId, bidDeadline }: { projectId: string; bidDeadline?: string | null }) {
   const queryClient = useQueryClient();
+  const user = useAuthStore((state) => state.user);
+  const canWrite = !user || hasPermission(user.permissions, "project:write");
+  const canApprove = !user || hasPermission(user.permissions, "project:approve");
   const [quote, setQuote] = useState("");
   const [cost, setCost] = useState("");
   const [taxRate, setTaxRate] = useState("0.09");
-  const [humanStatus, setHumanStatus] = useState("Conditional Go");
+  const [humanStatus, setHumanStatus] = useState<string | null>(null);
   const [reason, setReason] = useState("");
+  const [pullingQuote, setPullingQuote] = useState(false);
   const [notice, setNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   const data = useQuery({
@@ -169,6 +191,19 @@ export function DecisionCardPanel({ projectId }: { projectId: string }) {
     retry: false,
   });
 
+  const original = data.data?.profile_snapshot?.bid_deadline;
+  const changed = original !== undefined && bidDeadline !== undefined &&
+    (original && bidDeadline ? Date.parse(original) !== Date.parse(bidDeadline) : original !== bidDeadline);
+  const card = changed ? undefined : data.data;
+  const savedHumanStatus = card && HUMAN_DECISION_STATUSES.has(card.status) ? card.status : "";
+  const selectedHumanStatus = humanStatus ?? savedHumanStatus;
+  const computedExternalStatus =
+    card?.computed_status === "insufficient_data" ? "Conditional Go" : card?.computed_status;
+  const overrideReasonMissing =
+    Boolean(selectedHumanStatus && computedExternalStatus) &&
+    selectedHumanStatus !== computedExternalStatus &&
+    !reason.trim();
+
   const compute = useMutation({
     mutationFn: () =>
       apiFetch<DecisionCard>(`/projects/${projectId}/decision-card`, {
@@ -183,33 +218,66 @@ export function DecisionCardPanel({ projectId }: { projectId: string }) {
       }),
     onSuccess: (card) => {
       setNotice({ tone: "ok", text: `决策卡已生成（第 ${card.run_no} 次）。` });
-      setHumanStatus(card.status);
+      setHumanStatus(HUMAN_DECISION_STATUSES.has(card.status) ? card.status : null);
       queryClient.invalidateQueries({ queryKey: ["project-decision-card", projectId] });
+      queryClient.invalidateQueries({ queryKey: ["project-decision", projectId] });
       queryClient.invalidateQueries({ queryKey: ["project", projectId] });
+      queryClient.invalidateQueries({ queryKey: ["project-workspace", projectId] });
     },
     onError: (error) =>
       setNotice({ tone: "error", text: error instanceof Error ? error.message : "生成失败" }),
   });
 
   const confirm = useMutation({
-    mutationFn: () =>
-      apiFetch<DecisionCard>(`/projects/${projectId}/decision-card`, {
+    mutationFn: () => {
+      if (!selectedHumanStatus) throw new Error("请先选择投标结论");
+      if (overrideReasonMissing) throw new Error("人工覆盖决策状态必须填写理由");
+      return apiFetch<DecisionCard>(`/projects/${projectId}/decision-card`, {
         method: "PATCH",
         body: JSON.stringify({
-          human_status: humanStatus,
+          human_status: selectedHumanStatus,
           override_reason: reason.trim() || null,
         }),
-      }),
+      });
+    },
     onSuccess: (card) => {
-      setNotice({ tone: "ok", text: `决策已确认为 ${card.status}。` });
+      setNotice({ tone: "ok", text: `决策已确认为 ${decisionStatusLabel(card.status)}。` });
+      setHumanStatus(card.status);
       queryClient.invalidateQueries({ queryKey: ["project-decision-card", projectId] });
+      queryClient.invalidateQueries({ queryKey: ["project-decision", projectId] });
       queryClient.invalidateQueries({ queryKey: ["project", projectId] });
+      queryClient.invalidateQueries({ queryKey: ["project-workspace", projectId] });
     },
     onError: (error) =>
       setNotice({ tone: "error", text: error instanceof Error ? error.message : "确认失败" }),
   });
 
-  const card = data.data;
+  async function pullLatestQuote() {
+    if (pullingQuote) return;
+    setPullingQuote(true);
+    try {
+      const latest = await apiFetch<{ total_amount: string; quote_number: string }>(
+        `/projects/${projectId}/pricing/quote/latest`,
+      );
+      setQuote(String(latest.total_amount ?? ""));
+      setNotice({
+        tone: "ok",
+        text: `已从报价单 ${latest.quote_number} 带入总额 ${latest.total_amount} 元，可补全成本后点「生成决策卡」。`,
+      });
+    } catch (error) {
+      setNotice({
+        tone: "error",
+        text:
+          error instanceof ApiError && error.status === 404
+            ? "尚未生成报价单，请先在下方报价单面板生成。"
+            : error instanceof Error
+              ? error.message
+              : "读取最新报价单失败",
+      });
+    } finally {
+      setPullingQuote(false);
+    }
+  }
 
   return (
     <Card className="mt-4 p-5">
@@ -233,7 +301,11 @@ export function DecisionCardPanel({ projectId }: { projectId: string }) {
         ) : null}
       </div>
 
-      {notice ? (
+      {changed ? (
+        <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800">
+          投标截止时间已变更，原决策卡已失效。请核实补遗后重新生成决策卡。
+        </p>
+      ) : notice ? (
         <p className={`mt-3 rounded-lg px-3 py-2 text-sm ${notice.tone === "ok" ? "bg-emerald-50 text-emerald-700" : "bg-rose-50 text-rose-700"}`}>
           {notice.text}
         </p>
@@ -252,10 +324,24 @@ export function DecisionCardPanel({ projectId }: { projectId: string }) {
           税率
           <Input className="mt-1" value={taxRate} onChange={(event) => setTaxRate(event.target.value)} placeholder="0.09" />
         </label>
-        <div className="flex items-end">
-          <Button onClick={() => compute.mutate()} disabled={compute.isPending}>
+        <div className="flex flex-wrap items-end gap-2 lg:col-span-2">
+          <Button
+            onClick={() => compute.mutate()}
+            disabled={!canWrite || compute.isPending}
+            title={!canWrite ? "当前角色缺少项目编辑权限" : undefined}
+          >
             {compute.isPending ? "测算中…" : "生成决策卡"}
           </Button>
+          {canWrite ? (
+            <Button
+              variant="secondary"
+              onClick={() => void pullLatestQuote()}
+              disabled={pullingQuote}
+              title="从本项目最新报价单带入报价总额"
+            >
+              {pullingQuote ? "读取中…" : "带入最新报价单"}
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -290,23 +376,23 @@ export function DecisionCardPanel({ projectId }: { projectId: string }) {
             </div>
           ) : null}
           <div className="mt-4 overflow-x-auto">
-            <table className="min-w-full text-sm">
+            <table className="w-full min-w-[520px] text-sm">
               <thead className="border-b border-slate-200 text-left text-xs uppercase tracking-wide text-slate-500">
                 <tr>
-                  <th className="py-2 pr-3">维度</th>
-                  <th className="py-2 pr-3">得分</th>
-                  <th className="py-2 pr-3">权重</th>
-                  <th className="py-2">说明</th>
+                  <th className="whitespace-nowrap py-2 pr-3">维度</th>
+                  <th className="whitespace-nowrap py-2 pr-3">得分</th>
+                  <th className="whitespace-nowrap py-2 pr-3">权重</th>
+                  <th className="whitespace-nowrap py-2">说明</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {card.dimensions.map((dimension) => (
                   <tr key={dimension.key}>
-                    <td className="py-2 pr-3 font-medium">{dimension.label}</td>
-                    <td className="py-2 pr-3">
+                    <td className="whitespace-nowrap py-2 pr-3 font-medium">{dimension.label}</td>
+                    <td className="whitespace-nowrap py-2 pr-3">
                       {dimension.scored && dimension.score !== null ? dimension.score.toFixed(1) : "未计入"}
                     </td>
-                    <td className="py-2 pr-3">{dimension.weight}</td>
+                    <td className="whitespace-nowrap py-2 pr-3">{dimension.weight}</td>
                     <td className="py-2 text-slate-600">{dimension.reason}</td>
                   </tr>
                 ))}
@@ -323,26 +409,42 @@ export function DecisionCardPanel({ projectId }: { projectId: string }) {
             <p className="mt-3 text-xs text-slate-500">成本/报价输入需审批权限查看。</p>
           )}
 
-          <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
-            <select
-              className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-sm"
-              value={humanStatus}
-              onChange={(event) => setHumanStatus(event.target.value)}
-            >
-              <option value="Go">Go</option>
-              <option value="Conditional Go">Conditional Go</option>
-              <option value="No-Go">No-Go</option>
-            </select>
-            <Input
-              className="min-w-[220px] flex-1"
-              value={reason}
-              onChange={(event) => setReason(event.target.value)}
-              placeholder="人工覆盖理由（与计算状态不同时必填）"
-            />
-            <Button variant="secondary" onClick={() => confirm.mutate()} disabled={confirm.isPending}>
-              确认/覆盖
-            </Button>
-          </div>
+          {canApprove ? (
+            <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+              <select
+                className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-sm"
+                value={selectedHumanStatus}
+                onChange={(event) => setHumanStatus(event.target.value)}
+              >
+                <option value="" disabled>请选择结论</option>
+                <option value="Go">建议投标</option>
+                <option value="Conditional Go">有条件投标</option>
+                <option value="No-Go">不建议投标</option>
+              </select>
+              <Input
+                className="min-w-[220px] flex-1"
+                value={reason}
+                onChange={(event) => setReason(event.target.value)}
+                placeholder="人工覆盖理由（与计算状态不同时必填）"
+              />
+              {overrideReasonMissing ? (
+                <p className="w-full text-xs text-rose-600">
+                  人工结论与计算结论不同，请填写覆盖理由。
+                </p>
+              ) : null}
+              <Button
+                variant="secondary"
+                onClick={() => confirm.mutate()}
+                disabled={!selectedHumanStatus || overrideReasonMissing || confirm.isPending}
+              >
+                确认/覆盖
+              </Button>
+            </div>
+          ) : (
+            <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-400">
+              人工确认或覆盖决策结论需「项目审批」权限。
+            </p>
+          )}
         </>
       ) : null}
     </Card>

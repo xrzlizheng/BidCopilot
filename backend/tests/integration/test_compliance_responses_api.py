@@ -428,3 +428,83 @@ async def test_export_blocked_before_matrix_is_built() -> None:
         assert cleared.status_code != 409, cleared.text
     finally:
         await client.aclose()
+
+
+async def test_confirmed_responses_carry_over_across_unbuilt_intermediate_version() -> None:
+    """v1 已确认响应，经过未生成响应表的 v2 后，在 v3 重建时仍须完整继承，并批量写 section_ref。"""
+    client, headers, project_id = await _setup("responses-skip-v2")
+    try:
+        v1 = await client.post(f"/api/v1/projects/{project_id}/responses/build", headers=headers)
+        assert v1.status_code == 200, v1.text
+        cmmi = next(item for item in v1.json()["items"] if "CMMI3" in item["requirement_text"])
+        patched = await client.patch(
+            f"/api/v1/projects/{project_id}/responses/{cmmi['id']}",
+            json={
+                "response_status": "responded",
+                "response_note": "CMMI3 资质已放入资格审查文件",
+                "evidence_refs": ["CMMI3 证书"],
+                "section_ref": "资格证明文件",
+            },
+            headers=headers,
+        )
+        assert patched.status_code == 200, patched.text
+
+        # 上传 v2，故意不点“生成响应表”
+        v2_upload = await client.post(
+            f"/api/v1/projects/{project_id}/documents",
+            files={"file": ("tender-v2.txt", TENDER_V2.encode("utf-8"), "text/plain")},
+            headers=headers,
+        )
+        assert v2_upload.status_code == 200, v2_upload.text
+        assert v2_upload.json()["constraint"]["version"] == 2
+
+        # 再上传澄清 v3
+        v3_upload = await client.post(
+            f"/api/v1/projects/{project_id}/documents",
+            files={"file": ("clarify-v3.txt", CLARIFICATION.encode("utf-8"), "text/plain")},
+            headers=headers,
+        )
+        assert v3_upload.status_code == 200, v3_upload.text
+        assert v3_upload.json()["constraint"]["version"] == 3
+
+        before_build = await client.get(
+            f"/api/v1/projects/{project_id}/responses", headers=headers
+        )
+        assert before_build.status_code == 200, before_build.text
+        assert before_build.json()["constraint_version"] == 3
+        assert before_build.json()["total"] == 0
+        assert before_build.json()["prior_confirmed_count"] == 1
+
+        rebuilt_v3 = await client.post(
+            f"/api/v1/projects/{project_id}/responses/build", headers=headers
+        )
+        assert rebuilt_v3.status_code == 200, rebuilt_v3.text
+        v3_items = rebuilt_v3.json()["items"]
+        carried = next(item for item in v3_items if "CMMI3" in item["requirement_text"])
+        assert carried["response_status"] == "responded"
+        assert carried["response_note"] == "CMMI3 资质已放入资格审查文件"
+        assert carried["section_ref"] == "资格证明文件"
+
+        pending_ids = [
+            item["id"] for item in v3_items if item["response_status"] == "pending"
+        ][:2]
+        assert pending_ids
+        batch = await client.post(
+            f"/api/v1/projects/{project_id}/responses/batch",
+            json={
+                "response_ids": pending_ids,
+                "response_status": "responded",
+                "response_note": "详见技术方案",
+                "section_ref": "第三章 技术方案",
+            },
+            headers=headers,
+        )
+        assert batch.status_code == 200, batch.text
+        after_batch = await client.get(
+            f"/api/v1/projects/{project_id}/responses", headers=headers
+        )
+        by_id = {item["id"]: item for item in after_batch.json()["items"]}
+        for rid in pending_ids:
+            assert by_id[rid]["section_ref"] == "第三章 技术方案"
+    finally:
+        await client.aclose()

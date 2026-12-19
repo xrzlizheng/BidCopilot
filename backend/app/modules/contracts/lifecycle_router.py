@@ -30,6 +30,7 @@ from app.modules.contracts.records_service import (
     create_change,
     create_record,
     decide_change,
+    diff_record_fields,
     generate_draft,
     get_record_or_404,
     ledger_payload,
@@ -230,6 +231,9 @@ async def patch_contract_record(
     user: CurrentUser = Depends(require_permission("project:write")),
     session: AsyncSession = Depends(get_session),
 ) -> ContractRecordResponse:
+    # 先取修改前快照，审计里才能写清「哪个字段从什么改成了什么」。
+    before = await get_record_or_404(session, user.tenant_id, record_id)
+    changes = diff_record_fields(before, body)
     record = await update_record(
         session, tenant_id=user.tenant_id, record_id=record_id, payload=body
     )
@@ -240,7 +244,7 @@ async def patch_contract_record(
         "contract.record_updated",
         "contract_record",
         record.id,
-        {"fields": sorted(body.model_dump(exclude_unset=True).keys())},
+        {"fields": sorted(body.model_dump(exclude_unset=True).keys()), "changes": changes},
     )
     return response
 

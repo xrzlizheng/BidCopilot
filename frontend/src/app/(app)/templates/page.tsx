@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
@@ -39,6 +39,27 @@ type PackSection = {
   guidance?: string;
 };
 
+/** 模板范围徽标。模板（knowledge pack）后端只允许 personal / tenant（内置为 system），
+ *  这里保留 org_unit 映射只是为了容错；「部门」是知识库的 scope，不是模板的。 */
+const SCOPE_LABELS: Record<string, string> = {
+  system: "系统",
+  tenant: "企业",
+  org_unit: "部门",
+  personal: "个人",
+};
+
+const SKILL_STATUS_LABELS: Record<string, string> = {
+  ready: "可用",
+  planned: "规划中",
+};
+
+const MATERIAL_STATUS_LABELS: Record<string, string> = {
+  available: "已匹配",
+  unknown: "有待确认",
+  missing: "缺失",
+  to_write: "需编写",
+};
+
 type FormatProfile = {
   page?: { size?: string; margins_cm?: Record<string, number> };
   body?: { font?: string; size_pt?: number; line_spacing?: number };
@@ -50,6 +71,7 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
   const user = useAuthStore((state) => state.user);
   const canPublish = hasPermission(user?.permissions, "template:publish");
   const [projectId, setProjectId] = useState("");
+  const urlAppliedRef = useRef(false);
   const [templateCode, setTemplateCode] = useState("");
   const [formatCode, setFormatCode] = useState("");
   const [activeTab, setActiveTab] = useState<TemplatesTab>("apply");
@@ -85,12 +107,32 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
     [packs.data],
   );
   const selectedProject = projects.data?.find((project) => project.id === projectId);
+  // 项目已保存的模板名称：code 优先映射成模板名，列表未加载时退回 code，避免出现空白。
+  const packName = (code: string | null | undefined) =>
+    code ? ((packs.data ?? []).find((pack) => pack.code === code)?.name ?? code) : null;
+  const savedStructureName = packName(selectedProject?.template_code);
+  const savedFormatName = packName(selectedProject?.format_code);
+  const savedTemplateSummary = [
+    savedStructureName ? `结构模板「${savedStructureName}」` : null,
+    savedFormatName ? `格式模板「${savedFormatName}」` : null,
+  ]
+    .filter(Boolean)
+    .join(" 与 ");
   const selectedTemplate = structures.find((pack) => pack.code === templateCode);
   const selectedFormat = formats.find((pack) => pack.code === formatCode);
   const sections = ((selectedTemplate?.content_json.sections as PackSection[] | undefined) ?? []);
 
   useEffect(() => {
-    if (!projectId && projects.data?.length) {
+    if (!projects.data?.length) return;
+    if (!urlAppliedRef.current && typeof window !== "undefined") {
+      urlAppliedRef.current = true;
+      const paramId = new URLSearchParams(window.location.search).get("project_id");
+      if (paramId && projects.data.some((project) => project.id === paramId)) {
+        setProjectId(paramId);
+        return;
+      }
+    }
+    if (!projectId) {
       setProjectId(projects.data[0].id);
     }
   }, [projectId, projects.data]);
@@ -184,16 +226,38 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
     apply.mutate();
   }
 
+  // 二次确认只对「当时选中的项目 + 模板」有效：改了任一项就退回未确认态，
+  // 否则用户换项目后一次点击就会直接重建新项目的大纲。
+  useEffect(() => {
+    setConfirming(false);
+  }, [projectId, templateCode, formatCode]);
+
+  // 确认态超时自动失效，避免「确认」按钮长时间挂着，被后来的误触当成一次点击。
+  useEffect(() => {
+    if (!confirming) return;
+    const timer = window.setTimeout(() => setConfirming(false), 8000);
+    return () => window.clearTimeout(timer);
+  }, [confirming]);
+
   return (
     <>
       <PageHeader
         eyebrow="COMPOSE / KNOWLEDGE"
         title="模板与技能"
-        subtitle="结构模板决定投标文件的章节骨架；格式模板决定 docx 的页面与字体。内置模板独立编写，可被项目复用。"
+        // 小屏只保留一句核心说明，避免两行副标题把首屏挤满。
+        subtitle="结构模板决定章节骨架；格式模板决定 docx 版式。"
       />
       {message ? (
-        <div className="mb-4 rounded-xl border border-slate-200 bg-white/80 px-4 py-3 text-sm text-slate-700">
-          {message}
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white/80 px-4 py-3 text-sm text-slate-700">
+          <span>{message}</span>
+          {projectId ? (
+            <Link
+              href={`/projects/${projectId}`}
+              className="inline-flex items-center gap-1 text-xs font-medium text-electric-600 hover:underline"
+            >
+              返回项目工作区 →
+            </Link>
+          ) : null}
         </div>
       ) : null}
 
@@ -201,12 +265,18 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <Layers3 size={16} className="text-aurora-600" />
-            <h2 className="text-sm font-semibold">模板与技能</h2>
+            {/* 小屏隐藏重复标题与重复告警（页面标题已有「模板与技能」，应用页签里还有同一句重建提示），
+                把首屏空间让给真正的表单。 */}
+            <h2 className="hidden text-sm font-semibold sm:block">模板与技能</h2>
             <Badge tone="cyan">{structures.length} 结构 · {formats.length} 格式</Badge>
             {selectedProject ? <Badge tone="slate">{selectedProject.name}</Badge> : null}
           </div>
-          <p className="text-xs text-slate-500">应用模板会重建未审批章节；已有审批章节时会被拒绝。</p>
+          <p className="hidden text-xs text-slate-500 sm:block">
+            应用模板会重建未审批章节；已有审批章节时会被拒绝。
+          </p>
         </div>
+        {/* 窄屏三列会把标题挤成两行、说明被截断（「选择项目并…」），小屏改为紧凑横排：
+            只保留图标+标题、隐藏说明，避免单列堆叠占掉首屏。 */}
         <div className="mt-3 grid grid-cols-3 gap-2">
           {[
             { key: "apply" as const, label: "应用到项目", detail: "选择项目并生成大纲", icon: <Wand2 size={14} /> },
@@ -218,17 +288,19 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
               type="button"
               aria-pressed={activeTab === tab.key}
               onClick={() => setActiveTab(tab.key)}
-              className={`rounded-xl border px-3 py-2 text-left transition ${
+              className={`rounded-xl border px-2 py-2 text-left transition sm:px-3 ${
                 activeTab === tab.key
                   ? "border-aurora-500/60 bg-aurora-500/[0.06] text-slate-900 shadow-glow"
                   : "border-slate-200/80 bg-white/60 text-slate-600 hover:border-slate-300"
               }`}
             >
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+              {/* 小屏三列只有 ~110px 宽，「应用到项目」会折成两行，收紧字号并禁止换行。 */}
+              <span className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] font-semibold sm:gap-1.5 sm:text-xs">
                 <span className={activeTab === tab.key ? "text-aurora-600" : "text-slate-400"}>{tab.icon}</span>
                 {tab.label}
               </span>
-              <span className="mt-1 block truncate text-[11px] text-slate-500">{tab.detail}</span>
+              {/* 小屏隐藏说明文字：三列宽度只够标题，说明折行会把卡片撑高。 */}
+              <span className="mt-1 hidden text-[11px] text-slate-500 sm:block sm:truncate">{tab.detail}</span>
             </button>
           ))}
         </div>
@@ -253,9 +325,28 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
             </Select>
           </div>
           <div className="text-xs text-slate-500">
-            {selectedProject
-              ? `项目已保存：${selectedProject.template_code ?? "未选模板"} / ${selectedProject.format_code ?? "未选格式"}`
-              : "先创建项目并解析招标文件"}
+            {selectedProject ? (
+              <>
+                {/* 说清「已选」是页面上的选择，「已保存」才是项目里的实际配置，避免两者被读成矛盾。 */}
+                <div>
+                  项目已保存：
+                  {selectedProject.template_code
+                    ? (packs.data ?? []).find((p) => p.code === selectedProject.template_code)?.name ??
+                      selectedProject.template_code
+                    : "未选结构模板"}
+                  {" / "}
+                  {selectedProject.format_code
+                    ? (packs.data ?? []).find((p) => p.code === selectedProject.format_code)?.name ??
+                      selectedProject.format_code
+                    : "未选格式模板"}
+                </div>
+                <div className="mt-0.5 text-slate-400">
+                  下方「已选」只是当前页面的选择，点「应用模板并生成大纲」后才会写入项目。
+                </div>
+              </>
+            ) : (
+              "先创建项目并解析招标文件"
+            )}
           </div>
           <Button onClick={handleApply} disabled={!projectId || !templateCode || apply.isPending}>
             <Wand2 size={15} />
@@ -278,7 +369,9 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
         </div>
         {confirming ? (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
-            <span>应用模板会重建该项目未审批章节；已有审批章节时会被拒绝。</span>
+            <span>
+              应用模板会重建「{selectedProject?.name ?? "所选项目"}」的未审批章节；已有审批章节时会被拒绝。
+            </span>
             <button
               type="button"
               className="font-medium underline"
@@ -293,7 +386,25 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
 
       {activeTab === "library" ? (
       <>
-      <div className="mt-4 grid gap-4 xl:grid-cols-[1.35fr_1fr]">
+      {/* 说明放在两列之上，结构模板与格式模板都能看到（原来只挂在左列标题下）。
+          拆成「一句固定含义 + 一行项目状态」，长文案不再挤成一段。 */}
+      <div className="mt-4 space-y-0.5 text-xs text-slate-400">
+        <p>「已选」表示当前页面选中的模板；点「应用到项目 → 应用模板并生成大纲」后才会写入项目。</p>
+        {/* 徽标含义原本无处可查：系统=内置，企业=全租户共享，个人=仅创建者可用。 */}
+        <p>范围：系统＝内置模板；企业＝本租户共享；个人＝仅创建者可用。</p>
+        {selectedProject ? (
+          savedTemplateSummary ? (
+            <p className="text-slate-500">
+              「{selectedProject.name}」已保存 {savedTemplateSummary}，重新应用会覆盖。
+            </p>
+          ) : (
+            <p className="text-slate-500">「{selectedProject.name}」还没有保存模板。</p>
+          )
+        ) : (
+          <p className="text-slate-500">先在「应用到项目」选择项目。</p>
+        )}
+      </div>
+      <div className="mt-2 grid gap-4 xl:grid-cols-[1.35fr_1fr]">
         <Card className="p-5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -336,9 +447,6 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
                     <option value="personal">个人（仅自己）</option>
                     {canPublish ? <option value="tenant">企业（全员可用）</option> : null}
                   </Select>
-                </label>
-                <label className="text-xs text-slate-500">
-                  归属客户
                 </label>
               </div>
               <div className="mt-2 space-y-2">
@@ -439,14 +547,15 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
                                 : "blue"
                           }
                         >
-                          {pack.scope === "personal"
-                            ? "个人"
-                            : pack.scope === "system"
-                              ? "系统"
-                              : "企业"}
+                          {SCOPE_LABELS[pack.scope ?? "tenant"] ?? pack.scope ?? "企业"}
                         </Badge>
                         {pack.status === "draft" ? <Badge tone="amber">草稿</Badge> : null}
-                        {active ? <CheckCircle2 size={16} className="text-aurora-600" /> : null}
+                        {active ? (
+                          <Badge tone="blue">
+                            <CheckCircle2 size={12} className="mr-0.5 inline" />
+                            已选
+                          </Badge>
+                        ) : null}
                       </span>
                     </div>
                     <p className="mt-1 text-xs leading-5 text-slate-500">{pack.description}</p>
@@ -497,7 +606,13 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
                       <span className="text-sm font-medium">{pack.name}</span>
                       <span className="flex items-center gap-1">
                         {pack.scope === "system" ? <Badge tone="slate">系统</Badge> : null}
-                        {active ? <Badge tone="blue">已选</Badge> : null}
+                        {/* 与结构模板统一用同一个「已选」徽标 + 勾选图标，避免两处选中态表达不一致。 */}
+                        {active ? (
+                          <Badge tone="blue">
+                            <CheckCircle2 size={12} className="mr-0.5 inline" />
+                            已选
+                          </Badge>
+                        ) : null}
                       </span>
                     </div>
                     <p className="mt-1 text-xs text-slate-500">
@@ -574,7 +689,9 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-medium text-slate-800">{skill.name}</span>
-                    <Badge tone={skill.status === "ready" ? "green" : "slate"}>{skill.status}</Badge>
+                    <Badge tone={skill.status === "ready" ? "green" : "slate"}>
+                      {SKILL_STATUS_LABELS[skill.status] ?? skill.status}
+                    </Badge>
                   </div>
                   <p className="mt-1 text-xs leading-5 text-slate-500">{skill.description}</p>
                 </div>
@@ -585,7 +702,8 @@ export default function TemplatesPage() {  const queryClient = useQueryClient();
       </Card>
       ) : null}
       <p className="mt-3 text-right text-[11px] text-slate-400">
-        材料状态：available 已匹配 / unknown 有待确认 / missing 缺失 / to_write 需编写
+        材料状态：{MATERIAL_STATUS_LABELS.available} / {MATERIAL_STATUS_LABELS.unknown} /{" "}
+        {MATERIAL_STATUS_LABELS.missing} / {MATERIAL_STATUS_LABELS.to_write}
       </p>
     </>
   );

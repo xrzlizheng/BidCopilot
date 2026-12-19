@@ -1,10 +1,13 @@
 "use client";
 
+import { useState } from "react";
+import Link from "next/link";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, ShieldAlert, Sparkles } from "lucide-react";
 
 import { Badge, Button, Card, Loading } from "@/components/ui";
 import { ApiError, apiFetch } from "@/lib/api";
+import { formatDateTime } from "@/lib/datetime";
 
 export type QualificationGap = {
   requirement: string;
@@ -99,6 +102,7 @@ export function OpportunityMatchPanel({
   canWrite?: boolean;
 }) {
   const queryClient = useQueryClient();
+  const [recomputedAt, setRecomputedAt] = useState<string | null>(null);
   const queryKey = ["opportunity-match", opportunityId];
   const query = useQuery({
     queryKey,
@@ -108,7 +112,14 @@ export function OpportunityMatchPanel({
   const recompute = useMutation({
     mutationFn: () =>
       apiFetch<OpportunityMatch>(`/opportunities/${opportunityId}/match`, { method: "POST" }),
-    onSuccess: (data) => queryClient.setQueryData(queryKey, data),
+    onSuccess: (data) => {
+      queryClient.setQueryData(queryKey, data);
+      if (data.project_id) {
+        queryClient.invalidateQueries({ queryKey: ["opportunity", opportunityId] });
+        queryClient.invalidateQueries({ queryKey: ["projects"] });
+      }
+      setRecomputedAt(data.computed_at);
+    },
   });
 
   if (query.isLoading) return <Loading />;
@@ -165,6 +176,14 @@ export function OpportunityMatchPanel({
         ) : null}
       </div>
 
+      {recomputedAt ? (
+        <p className="mt-2 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700">
+          已按当前订阅与资格重新计算（{formatDateTime(recomputedAt)}）。
+        </p>
+      ) : null}
+      {recompute.error ? (
+        <p className="mt-2 text-sm text-rose-600">{recompute.error.message}</p>
+      ) : null}
       <div className="mt-3 flex flex-wrap gap-1.5">
         {match.hit_groups.length ? (
           hitGroupLabels(match.hit_groups).map((label) => (
@@ -217,6 +236,36 @@ export function OpportunityMatchPanel({
               );
             })}
           </ul>
+          {/* 资格未知是「推荐立项」的唯一硬门槛：按是否已立项给出唯一主路径，避免用户两头猜。 */}
+          {match.qualified !== true ? (
+            <div className="mt-2 rounded-lg bg-slate-50 px-3 py-2 text-xs leading-5 text-slate-600">
+              {match.project_id ? (
+                <>
+                  下一步：
+                  <Link
+                    className="mx-1 font-medium text-blue-600 hover:underline"
+                    href={`/projects/${match.project_id}`}
+                  >
+                    到该项目上传招标文件
+                  </Link>
+                  让系统解析资格要求后重算；也可以先
+                  <Link className="mx-1 text-blue-600 hover:underline" href="/assets">
+                    补录企业资质
+                  </Link>
+                  。
+                </>
+              ) : (
+                <>
+                  下一步：先把机会转为投标项目并上传招标文件，系统会解析资格要求；
+                  也可以先
+                  <Link className="mx-1 text-blue-600 hover:underline" href="/assets">
+                    补录企业资质
+                  </Link>
+                  让自检有比对依据。
+                </>
+              )}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -232,8 +281,8 @@ export function OpportunityMatchPanel({
       ) : null}
 
       <p className="mt-4 border-t border-slate-100 pt-3 text-[11px] text-slate-400">
-        引擎 {match.engine_version} · 计算于 {match.computed_at.slice(0, 16).replace("T", " ")}
-        {match.project_id ? " · 已自动立项" : ""}
+        引擎 {match.engine_version} · 计算于 {formatDateTime(match.computed_at)}
+        {match.project_id ? " · 已关联项目" : ""}
       </p>
     </Card>
   );

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FileSignature, Plus, X } from "lucide-react";
 
@@ -12,6 +12,7 @@ import {
 } from "@/components/contract-lifecycle-panel";
 import { ApiError, apiFetch } from "@/lib/api";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { useDialogFocus } from "@/lib/use-dialog-focus";
 
 type ContractRecordList = {
   items: ContractRecordDetail[];
@@ -78,6 +79,17 @@ const EMPTY_FORM: CreateForm = {
   currency: "CNY",
 };
 
+function formatAmount(value: string | null | undefined): string {
+  if (value === null || value === undefined || value === "") return "—";
+  const amount = Number(value);
+  return Number.isNaN(amount)
+    ? String(value)
+    : new Intl.NumberFormat("zh-CN", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      }).format(amount);
+}
+
 export default function ContractsPage() {
   const user = useAuthStore((state) => state.user);
   const queryClient = useQueryClient();
@@ -90,6 +102,17 @@ export default function ContractsPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [projectFilter, setProjectFilter] = useState("");
   const [createdNotice, setCreatedNotice] = useState<string | null>(null);
+  const createDialogRef = useRef<HTMLDivElement>(null);
+  const createButtonRef = useRef<HTMLButtonElement>(null);
+  const queryAppliedRef = useRef(false);
+
+  useDialogFocus({
+    open: showCreate,
+    dialogRef: createDialogRef,
+    onEscape: () => setShowCreate(false),
+    initialFocusSelector: "#contract-project-search",
+    returnFocusRef: createButtonRef,
+  });
 
   const query = useQuery({
     queryKey: ["contract-records", status],
@@ -107,6 +130,34 @@ export default function ContractsPage() {
     enabled: canRead,
     retry: false,
   });
+
+  useEffect(() => {
+    if (queryAppliedRef.current || !canWrite || !projectsQuery.data?.length) return;
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const createFor = params.get("create_for");
+    if (!createFor) {
+      queryAppliedRef.current = true;
+      return;
+    }
+    const targetProject = projectsQuery.data.find((item) => item.id === createFor);
+    if (!targetProject) return;
+    queryAppliedRef.current = true;
+    const partyB = params.get("party_b") ?? "";
+    const amount = params.get("amount") ?? "";
+    setForm({
+      ...EMPTY_FORM,
+      contract_no: newContractNo(),
+      project_id: targetProject.id,
+      title: targetProject.name,
+      party_a: targetProject.buyer ?? "",
+      party_b: partyB,
+      amount,
+    });
+    setProjectFilter("");
+    setFormError(null);
+    setShowCreate(true);
+  }, [canWrite, projectsQuery.data]);
 
   const createMutation = useMutation({
     mutationFn: (payload: Record<string, unknown>) =>
@@ -136,22 +187,6 @@ export default function ContractsPage() {
 
   const rows = useMemo(() => query.data?.items ?? [], [query.data]);
   const activeId = selectedId ?? rows[0]?.id ?? null;
-
-  useEffect(() => {
-    if (!showCreate) return;
-    const timer = window.setTimeout(
-      () => document.getElementById("contract-project-search")?.focus(),
-      60,
-    );
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") setShowCreate(false);
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [showCreate]);
 
   function openCreate() {
     setForm({ ...EMPTY_FORM, contract_no: newContractNo() });
@@ -251,7 +286,7 @@ export default function ContractsPage() {
               ))}
             </Select>
             {canWrite ? (
-              <Button onClick={showCreate ? () => setShowCreate(false) : openCreate}>
+              <Button ref={createButtonRef} onClick={showCreate ? () => setShowCreate(false) : openCreate}>
                 {showCreate ? (
                   <>
                     <X size={14} /> 取消
@@ -290,7 +325,10 @@ export default function ContractsPage() {
             className="absolute inset-0 cursor-default bg-slate-900/30 backdrop-blur-[1px]"
             onClick={() => setShowCreate(false)}
           />
-          <div className="relative flex h-full w-full max-w-xl flex-col bg-white shadow-2xl">
+          <div
+            ref={createDialogRef}
+            className="relative flex h-full w-full max-w-xl flex-col bg-white shadow-2xl"
+          >
             <div className="flex shrink-0 items-start justify-between gap-3 border-b border-slate-200/70 px-5 py-4">
               <div>
                 <h2 className="text-sm font-semibold text-slate-800">新建合同主数据</h2>
@@ -370,7 +408,7 @@ export default function ContractsPage() {
               <span className="mono-label text-slate-500">乙方</span>
               <Input
                 className="mt-1 w-full"
-                placeholder={user?.tenant_name ?? ""}
+                placeholder="如：XX科技有限公司（留空则待填）"
                 value={form.party_b}
                 onChange={(event) => setForm((p) => ({ ...p, party_b: event.target.value }))}
               />
@@ -429,25 +467,34 @@ export default function ContractsPage() {
             </label>
           </div>
 
-              {formError ? (
-                <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">{formError}</p>
-              ) : null}
             </div>
 
-            <div className="flex shrink-0 items-center gap-2 border-t border-slate-200/70 px-5 py-3">
-              <Button onClick={submitCreate} disabled={createMutation.isPending}>
-                {createMutation.isPending ? "创建中…" : "创建合同"}
-              </Button>
-              <Button
-                variant="secondary"
-                onClick={() => {
-                  setShowCreate(false);
-                  setFormError(null);
-                }}
-              >
-                取消
-              </Button>
-              <span className="ml-auto text-[11px] text-slate-400">带 * 为必填</span>
+            <div
+              className="shrink-0 border-t border-slate-200/70"
+              role="region"
+              aria-label="合同创建操作"
+            >
+              {/* 错误必须靠近固定底部的提交按钮：移动端表单很长，放在滚动区尾部会不可见。 */}
+              {formError ? (
+                <p role="alert" className="mx-5 mt-3 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                  {formError}
+                </p>
+              ) : null}
+              <div className="flex items-center gap-2 px-5 py-3">
+                <Button onClick={submitCreate} disabled={createMutation.isPending}>
+                  {createMutation.isPending ? "创建中…" : "创建合同"}
+                </Button>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setShowCreate(false);
+                    setFormError(null);
+                  }}
+                >
+                  取消
+                </Button>
+                <span className="ml-auto text-[11px] text-slate-400">带 * 为必填</span>
+              </div>
             </div>
           </div>
         </div>
@@ -459,7 +506,21 @@ export default function ContractsPage() {
         <Card className="p-6 text-sm text-rose-600">{query.error.message}</Card>
       ) : rows.length === 0 ? (
         <Card>
-          <EmptyState text="暂无合同台账记录。点击右上角「新建合同」建立第一份合同主数据。" />
+          <EmptyState
+            text={
+              status === "all"
+                ? "暂无合同台账记录。点击右上角「新建合同」建立第一份合同主数据。"
+                : "当前筛选条件下没有合同记录。"
+            }
+            hint={status === "all" ? undefined : "可清除状态筛选查看全部合同。"}
+            action={
+              status === "all" ? undefined : (
+                <Button variant="secondary" onClick={() => setStatus("all")}>
+                  清除筛选
+                </Button>
+              )
+            }
+          />
         </Card>
       ) : (
         <div className="grid gap-4 xl:grid-cols-[minmax(280px,380px)_1fr]">
@@ -498,7 +559,7 @@ export default function ContractsPage() {
                         projectNameById.get(row.project_id) !== row.title
                           ? `${projectNameById.get(row.project_id)} · `
                           : ""}
-                        {row.currency} {row.amount ?? "—"} · 到期 {row.expiry_date ?? "未设置"}
+                        {row.currency} {formatAmount(row.amount)} · 到期 {row.expiry_date ?? "未设置"}
                       </p>
                     </button>
                   </li>
@@ -508,7 +569,7 @@ export default function ContractsPage() {
           </Card>
 
           {activeId ? (
-            <div id="contract-detail" className="scroll-mt-20">
+            <div id="contract-detail" className="min-w-0 scroll-mt-20">
               <ContractLifecyclePanel key={activeId} recordId={activeId} />
             </div>
           ) : null}

@@ -39,7 +39,29 @@ const KINDS = [
   { value: "other", label: "其他" },
 ];
 
+const DOCUMENT_STATUS_LABELS: Record<string, string> = {
+  parsed: "已解析",
+  processing: "解析中",
+  pending: "待解析",
+  failed: "解析失败",
+};
+
+const DOCUMENT_STATUS_TONES: Record<string, "green" | "amber" | "rose" | "slate"> = {
+  parsed: "green",
+  processing: "amber",
+  pending: "slate",
+  failed: "rose",
+};
+
 type KnowledgeTab = "documents" | "images" | "recall" | "permissions";
+
+type UploadProgress = {
+  current: number;
+  total: number;
+  filename: string;
+  succeeded: number;
+  failed: number;
+};
 
 function sizeLabel(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
@@ -70,6 +92,7 @@ export default function KnowledgePage() {
   const [docKind, setDocKind] = useState("product");
   const [docTags, setDocTags] = useState("");
   const [docFiles, setDocFiles] = useState<File[]>([]);
+  const [docProgress, setDocProgress] = useState<UploadProgress | null>(null);
   const [aclSubjectType, setAclSubjectType] = useState<"user" | "tenant" | "org_unit">("user");
   const [aclSubjectId, setAclSubjectId] = useState("");
   const [aclRole, setAclRole] = useState("viewer");
@@ -79,6 +102,7 @@ export default function KnowledgePage() {
   const [imageTags, setImageTags] = useState("");
   const [imageSensitive, setImageSensitive] = useState(false);
   const [imageFiles, setImageFiles] = useState<File[]>([]);
+  const [imageProgress, setImageProgress] = useState<UploadProgress | null>(null);
   const [query, setQuery] = useState("");
   const [submitted, setSubmitted] = useState("");
   const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(null);
@@ -131,6 +155,22 @@ export default function KnowledgePage() {
     queryKey: ["knowledge-documents", selectedKbId],
     queryFn: () => apiFetch<KnowledgeDocument[]>(`/knowledge/documents${kbQuery}`),
   });
+  // 模板草稿的前置条件由后端统一判定（与生成逻辑共用同一份条件），前端只展示，不再自己算。
+  const draftReadiness = useQuery({
+    queryKey: ["knowledge-template-draft-readiness", selectedKbId],
+    queryFn: () =>
+      apiFetch<{
+        eligible_documents: number;
+        required_documents: number;
+        required_sections: number;
+      }>(`/knowledge/bases/${selectedKbId}/template-draft/readiness`),
+    enabled: Boolean(selectedKbId),
+  });
+  const eligibleDocuments = draftReadiness.data?.eligible_documents ?? null;
+  const requiredDocuments = draftReadiness.data?.required_documents ?? 2;
+  const requiredSections = draftReadiness.data?.required_sections ?? 3;
+  // 已知不足时直接禁用，避免"点了才报错"；readiness 未取到时交给后端校验。
+  const caseShortage = eligibleDocuments !== null && eligibleDocuments < requiredDocuments;
   const images = useQuery({
     queryKey: ["knowledge-images", selectedKbId],
     queryFn: () => apiFetch<KnowledgeImageAsset[]>(`/knowledge/images${kbQuery}`),
@@ -245,7 +285,15 @@ export default function KnowledgePage() {
       const tags = overrides?.tags ?? docTags;
       const succeeded: KnowledgeDocument[] = [];
       const failures: string[] = [];
-      for (const file of docFiles) {
+      setDocProgress(null);
+      for (const [index, file] of docFiles.entries()) {
+        setDocProgress({
+          current: index + 1,
+          total: docFiles.length,
+          filename: file.name,
+          succeeded: succeeded.length,
+          failed: failures.length,
+        });
         const data = new FormData();
         data.append("file", file);
         data.append("kind", kind);
@@ -263,6 +311,7 @@ export default function KnowledgePage() {
           failures.push(`${file.name}: ${error instanceof Error ? error.message : "上传失败"}`);
         }
       }
+      setDocProgress(null);
       return { succeeded, failures };
     },
     onSuccess: ({ succeeded, failures }) => {
@@ -282,15 +331,36 @@ export default function KnowledgePage() {
       setDocTags("");
       queryClient.invalidateQueries({ queryKey: ["knowledge-documents"] });
     },
-    onError: (error) => setMessage(error instanceof Error ? error.message : "上传失败"),
+    onError: (error) => {
+      setDocProgress(null);
+      setMessage(error instanceof Error ? error.message : "上传失败");
+    },
   });
+
+  useEffect(() => {
+    if (!uploadDocument.data?.succeeded.length) return;
+    const timer = window.setTimeout(() => {
+      const target = document.getElementById("knowledge-documents");
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+      target?.focus({ preventScroll: true });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [uploadDocument.data]);
 
   const uploadImage = useMutation({
     mutationFn: async () => {
       if (!imageFiles.length) throw new Error("请选择图片");
       const succeeded: KnowledgeImageAsset[] = [];
       const failures: string[] = [];
-      for (const file of imageFiles) {
+      setImageProgress(null);
+      for (const [index, file] of imageFiles.entries()) {
+        setImageProgress({
+          current: index + 1,
+          total: imageFiles.length,
+          filename: file.name,
+          succeeded: succeeded.length,
+          failed: failures.length,
+        });
         const data = new FormData();
         data.append("file", file);
         if (imageFiles.length === 1 && imageTitle.trim()) data.append("title", imageTitle.trim());
@@ -311,6 +381,7 @@ export default function KnowledgePage() {
           failures.push(`${file.name}: ${error instanceof Error ? error.message : "上传失败"}`);
         }
       }
+      setImageProgress(null);
       return { succeeded, failures };
     },
     onSuccess: ({ succeeded, failures }) => {
@@ -332,8 +403,21 @@ export default function KnowledgePage() {
       setImageSensitive(false);
       queryClient.invalidateQueries({ queryKey: ["knowledge-images"] });
     },
-    onError: (error) => setMessage(error instanceof Error ? error.message : "上传失败"),
+    onError: (error) => {
+      setImageProgress(null);
+      setMessage(error instanceof Error ? error.message : "上传失败");
+    },
   });
+
+  useEffect(() => {
+    if (!uploadImage.data?.succeeded.length) return;
+    const timer = window.setTimeout(() => {
+      const target = document.getElementById("knowledge-images");
+      target?.scrollIntoView({ behavior: "smooth", block: "start" });
+      target?.focus({ preventScroll: true });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [uploadImage.data]);
 
   const removeDocument = useMutation({
     mutationFn: (id: string) => apiFetch(`/knowledge/documents/${id}`, { method: "DELETE" }),
@@ -418,6 +502,34 @@ export default function KnowledgePage() {
     setImageEditTitle(image.title);
     setImageEditCaption(image.caption ?? "");
     setImageEditTags(image.tags.join(", "));
+  }
+
+  // 桌面表格与窄屏卡片共用同一套删除确认状态，避免两处交互不一致。
+  function renderDocumentDeleteAction(document: { id: string }) {
+    return pendingDelete?.kind === "document" && pendingDelete.id === document.id ? (
+      <div className="flex items-center justify-end gap-1">
+        <button
+          className="rounded-lg bg-rose-50 px-2 py-1 text-xs text-rose-600"
+          onClick={() => removeDocument.mutate(document.id)}
+        >
+          确认删除
+        </button>
+        <button
+          className="rounded-lg bg-slate-100 px-2 py-1 text-xs text-slate-600"
+          onClick={() => setPendingDelete(null)}
+        >
+          取消
+        </button>
+      </div>
+    ) : (
+      <button
+        className="rounded-lg p-2 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
+        aria-label="删除文档"
+        onClick={() => setPendingDelete({ kind: "document", id: document.id })}
+      >
+        <Trash2 size={15} />
+      </button>
+    );
   }
 
   return (
@@ -741,6 +853,7 @@ export default function KnowledgePage() {
             <Button
               variant="secondary"
               disabled={uploadDocument.isPending || docFiles.length === 0}
+              title={docFiles.length === 0 ? "请先选择至少一份历史标书文件" : undefined}
               onClick={() => uploadDocument.mutate({ kind: "case", tags: "历史标书" })}
             >
               <Upload size={14} />{" "}
@@ -750,9 +863,13 @@ export default function KnowledgePage() {
             </Button>
             <Button
               variant="secondary"
-              disabled={!selectedKbId || generateTemplateDraft.isPending}
+              disabled={!selectedKbId || caseShortage || generateTemplateDraft.isPending}
               title={
-                selectedKbId ? undefined : "请先在上方选择一个知识库，再生成结构模板草稿"
+                !selectedKbId
+                  ? "请先在上方选择一个知识库，再生成结构模板草稿"
+                  : caseShortage
+                    ? `当前库内可参与生成的历史标书 ${eligibleDocuments} 份，至少需要 ${requiredDocuments} 份`
+                    : undefined
               }
               onClick={() => generateTemplateDraft.mutate()}
             >
@@ -761,8 +878,10 @@ export default function KnowledgePage() {
             </Button>
             <span className="text-xs text-slate-500">
               {selectedKbId
-                ? "基于所选知识库内已入库的历史标书生成"
-                : "需先选择一个知识库"}
+                ? // 门槛与当前可参与数量都来自后端 readiness（与生成逻辑同一份判定），不再前端硬编码。
+                  `基于所选知识库内已入库的历史标书生成（需 ≥ ${requiredDocuments} 份案例文档、可识别章节 ≥ ${requiredSections} 个；当前可参与 ${eligibleDocuments ?? "…"} 份）`
+                : // 下拉框此时显示的是「全部可访问知识库」，直接说「需先选择一个知识库」会让人以为已经选过了。
+                  "当前为「全部可访问知识库」，请在上方选择具体知识库后再生成"}
             </span>
           </div>
           {generatedDraft ? (
@@ -794,7 +913,7 @@ export default function KnowledgePage() {
           <div className="flex items-center gap-2">
             <FileText size={16} className="text-electric-600" />
             <h2 className="text-sm font-semibold">上传文档</h2>
-            <span className="mono-label text-slate-400">DOCX / PDF / TXT / MD / XLSX / PPTX</span>
+            <span className="mono-label text-slate-400">DOCX / PDF（含扫描 OCR） / TXT / MD / XLSX / PPTX</span>
           </div>
           <div className="mt-4 grid gap-3 sm:grid-cols-2">
             <label className="text-sm">
@@ -839,6 +958,12 @@ export default function KnowledgePage() {
               ? `解析入库中…${docFiles.length > 1 ? `（${docFiles.length}）` : ""}`
               : `上传并解析${docFiles.length > 1 ? `（${docFiles.length}）` : ""}`}
           </Button>
+          {docProgress ? (
+            <p role="status" className="mt-2 text-xs text-slate-500">
+              正在解析 {docProgress.current}/{docProgress.total}：{docProgress.filename} · 成功{" "}
+              {docProgress.succeeded} · 失败 {docProgress.failed}
+            </p>
+          ) : null}
         </Card>
       </div>
       ) : null}
@@ -897,6 +1022,12 @@ export default function KnowledgePage() {
               ? `上传中…${imageFiles.length > 1 ? `（${imageFiles.length}）` : ""}`
               : `上传图片${imageFiles.length > 1 ? `（${imageFiles.length}）` : ""}`}
           </Button>
+          {imageProgress ? (
+            <p role="status" className="mt-2 text-xs text-slate-500">
+              正在上传 {imageProgress.current}/{imageProgress.total}：{imageProgress.filename} · 成功{" "}
+              {imageProgress.succeeded} · 失败 {imageProgress.failed}
+            </p>
+          ) : null}
         </Card>
       </div>
       ) : null}
@@ -934,7 +1065,7 @@ export default function KnowledgePage() {
                     <div key={`${hit.document_id}-${index}`} className="rounded-xl border border-slate-200 bg-white/70 p-3">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-medium text-slate-700">{hit.title}</span>
-                        <Badge tone="blue">score {hit.score}</Badge>
+                        <Badge tone="blue">score {Number(hit.score).toFixed(2)}</Badge>
                       </div>
                       <p className="mt-1 line-clamp-3 text-xs leading-5 text-slate-500">{hit.chunk}</p>
                     </div>
@@ -969,7 +1100,7 @@ export default function KnowledgePage() {
       ) : null}
 
       {activeTab === "documents" ? (
-      <Card className="mt-4">
+      <Card id="knowledge-documents" tabIndex={-1} className="mt-4 scroll-mt-4">
         <div className="flex items-center gap-2 border-b border-slate-100 px-5 py-4">
           <BookOpen size={16} className="text-electric-600" />
           <h2 className="text-sm font-semibold">已入库文档</h2>
@@ -980,7 +1111,8 @@ export default function KnowledgePage() {
         ) : !documents.data || documents.data.length === 0 ? (
           <EmptyState text="暂无文档。上传产品资料后，生成章节时会自动召回。" />
         ) : (
-          <div className="overflow-x-auto">
+          <>
+          <div className="hidden overflow-x-auto md:block">
             <table className="min-w-full text-sm">
               <thead className="border-b border-slate-200 bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
                 <tr>
@@ -1012,42 +1144,53 @@ export default function KnowledgePage() {
                     </td>
                     <td className="px-5 py-3 text-slate-600">{kindLabel(document.kind)}</td>
                     <td className="px-5 py-3">
-                      <Badge tone={document.status === "parsed" ? "green" : "rose"}>{document.status}</Badge>
+                      <Badge tone={DOCUMENT_STATUS_TONES[document.status] ?? "slate"}>
+                        {DOCUMENT_STATUS_LABELS[document.status] ?? document.status}
+                      </Badge>
                     </td>
                     <td className="px-5 py-3 text-xs text-slate-500">{document.tags.join("、") || "—"}</td>
                     <td className="px-5 py-3 text-slate-600">{document.text_chars}</td>
                     <td className="px-5 py-3 text-slate-600">{sizeLabel(document.size_bytes)}</td>
-                    <td className="px-5 py-3 text-right">
-                      {pendingDelete?.kind === "document" && pendingDelete.id === document.id ? (
-                        <div className="flex items-center justify-end gap-1">
-                          <button
-                            className="rounded-lg bg-rose-50 px-2 py-1 text-xs text-rose-600"
-                            onClick={() => removeDocument.mutate(document.id)}
-                          >
-                            确认删除
-                          </button>
-                          <button
-                            className="rounded-lg bg-slate-100 px-2 py-1 text-xs text-slate-600"
-                            onClick={() => setPendingDelete(null)}
-                          >
-                            取消
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          className="rounded-lg p-2 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
-                          aria-label="删除文档"
-                          onClick={() => setPendingDelete({ kind: "document", id: document.id })}
-                        >
-                          <Trash2 size={15} />
-                        </button>
-                      )}
-                    </td>
+                    <td className="px-5 py-3 text-right">{renderDocumentDeleteAction(document)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+          {/* 窄屏 7 列表格会被挤成多行：卡片保留标题、状态、类型、字数大小、标签与删除。 */}
+          <div className="space-y-2 p-4 md:hidden" role="region" aria-label="已入库文档卡片">
+            {documents.data.map((document) => (
+              <article key={`doc-card-${document.id}`} className="rounded-xl border border-slate-200 p-3">
+                <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    className="text-left text-sm font-medium text-slate-800 hover:text-electric-600 hover:underline"
+                    onClick={() =>
+                      setSelectedDocumentId((current) =>
+                        current === document.id ? null : document.id,
+                      )
+                    }
+                  >
+                    {document.title}
+                  </button>
+                  <Badge tone={DOCUMENT_STATUS_TONES[document.status] ?? "slate"}>
+                    {DOCUMENT_STATUS_LABELS[document.status] ?? document.status}
+                  </Badge>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-400">{document.filename}</p>
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                  <Badge tone="slate">{kindLabel(document.kind)}</Badge>
+                  <span>字数 {document.text_chars}</span>
+                  <span>大小 {sizeLabel(document.size_bytes)}</span>
+                </div>
+                {document.tags.length > 0 ? (
+                  <p className="mt-1 text-xs text-slate-500">标签：{document.tags.join("、")}</p>
+                ) : null}
+                <div className="mt-2 flex justify-end">{renderDocumentDeleteAction(document)}</div>
+              </article>
+            ))}
+          </div>
+          </>
         )}
       </Card>
       ) : null}
@@ -1141,7 +1284,7 @@ export default function KnowledgePage() {
       ) : null}
 
       {activeTab === "images" ? (
-      <Card className="mt-4">
+      <Card id="knowledge-images" tabIndex={-1} className="mt-4 scroll-mt-4">
         <div className="flex items-center gap-2 border-b border-slate-100 px-5 py-4">
           <ImageIcon size={16} className="text-aurora-600" />
           <h2 className="text-sm font-semibold">图片资产</h2>
@@ -1265,4 +1408,3 @@ export default function KnowledgePage() {
     </>
   );
 }import { useConfirm } from "@/components/confirm-dialog";
-

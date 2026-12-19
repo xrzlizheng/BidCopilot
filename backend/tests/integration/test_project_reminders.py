@@ -67,11 +67,12 @@ async def test_project_deadline_reminders_are_idempotent_and_skip_empty_deadline
                 ).scalars()
             )
 
-        assert first >= 2, "bid deadline 7/3 day reminders should fire"
+        assert first == 1, "迟建只发当前 3 天窗口，不补发已错过的 7 天提醒"
         assert second == 0, "same node/offset must not send twice"
-        assert {row.offset_days for row in rows} == {7, 3}
+        assert [row.offset_days for row in rows] == [3]
         assert all(row.status == "sent" for row in rows)
-        assert len(notifications) >= 2
-        assert all(row.project_id != no_deadline_id for row in rows)
+        assert len(notifications) == 1
+        assert "还有 2 天 23 小时" in notifications[0].title
+        assert all(str(row.project_id) != no_deadline_id for row in rows)
     finally:
         await cleanup_tenants([tenant_id])

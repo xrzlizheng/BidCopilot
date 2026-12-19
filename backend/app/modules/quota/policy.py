@@ -33,6 +33,12 @@ async def enforce_ai_word_limit(
 
 
 @asynccontextmanager
-async def project_creation_guard(tenant_id: Any) -> AsyncIterator[None]:
-    # 企业版为「配额检查 + 租户级互斥锁」防并发绕过；社区版不限量，直通。
+async def project_creation_guard(session: AsyncSession, tenant_id: Any) -> AsyncIterator[None]:
+    # 传入实际创建项目的写事务；社区版不限量，直通。
+    yield
+
+
+@asynccontextmanager
+async def seat_creation_guard(session: AsyncSession, tenant_id: Any) -> AsyncIterator[None]:
+    # 传入新增或激活成员的写事务；社区版不限量，直通。
     yield

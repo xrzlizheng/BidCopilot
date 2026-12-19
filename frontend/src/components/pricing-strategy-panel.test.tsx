@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -154,6 +154,10 @@ describe("PricingStrategyPanel", () => {
     expect(screen.getByText(/未使用默认值补齐/)).toBeTruthy();
     expect(screen.getByText(/非中标承诺/)).toBeTruthy();
     expect(screen.getByText(/P25/)).toBeTruthy();
+    expect(screen.getByText(/成本参数来源：企业自定义（报价成本参数）/)).toBeTruthy();
+    expect(screen.getByText(/目标利润率档位来源：工具默认/)).toBeTruthy();
+    expect(screen.queryByText(/tenant-setting:/)).toBeNull();
+    expect(screen.queryByText(/tool-default/)).toBeNull();
   });
 
   it("posts candidate inputs and renders the generated strategy", async () => {
@@ -238,5 +242,34 @@ describe("PricingStrategyPanel", () => {
     expect(screen.getByText("均衡")).toBeTruthy();
     expect(screen.getByText("进取")).toBeTruthy();
     expect(screen.getByText(/不是模型预测，也不构成中标承诺/)).toBeTruthy();
+  });
+
+  it("档位表与敏感性表保留最小表宽，窄屏不压缩列", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path.endsWith("/pricing/strategy/latest")) return STRATEGY;
+      if (path.endsWith("/pricing/price-band")) return BAND;
+      throw new Error(`unexpected path: ${path}`);
+    });
+
+    renderPanel();
+    expect((await screen.findAllByText("数据不足")).length).toBeGreaterThan(0);
+
+    const tierTable = screen.getByText("方案").closest("table") as HTMLTableElement;
+    expect(tierTable).toHaveClass("min-w-[620px]");
+    for (const header of within(tierTable).getAllByRole("columnheader")) {
+      expect(header).toHaveClass("whitespace-nowrap");
+    }
+    // 短字段不拆行；“理由与风险”列是长文本，保留换行能力
+    expect(tierTable.querySelector("tbody td")).toHaveClass("whitespace-nowrap");
+    expect(tierTable.querySelector("tbody td:last-child")).not.toHaveClass("whitespace-nowrap");
+
+    const sensitivityTable = screen.getByText("报价变动").closest("table") as HTMLTableElement;
+    expect(sensitivityTable).toHaveClass("min-w-[560px]");
+    for (const header of within(sensitivityTable).getAllByRole("columnheader")) {
+      expect(header).toHaveClass("whitespace-nowrap");
+    }
+    for (const cell of sensitivityTable.querySelectorAll("tbody td")) {
+      expect(cell).toHaveClass("whitespace-nowrap");
+    }
   });
 });

@@ -175,6 +175,8 @@ async def test_data_ops_cost_and_health_aggregation() -> None:
             assert body["sources"][0]["runs"] == 2
             assert body["sources"][0]["succeeded"] == 1
             assert body["sources"][0]["failed"] == 1
+            assert body["sources"][0]["not_started"] == 0
+            assert body["sources"][0]["attempted"] == 2
             assert body["sources"][0]["success_rate"] == 50.0
             assert body["sources"][0]["last_failed_error"] == "timeout"
 

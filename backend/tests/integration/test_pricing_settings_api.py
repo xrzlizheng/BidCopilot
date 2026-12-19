@@ -122,6 +122,9 @@ async def test_pricing_settings_configure_then_strategy_tier_and_quote() -> None
                 "pricing-settings-engineer", role_code="bid_engineer", tenant_id=tenant_id
             )
             engineer_headers = await login(client, engineer_email)
+            readable = await client.get(SETTINGS_URL, headers=engineer_headers)
+            assert readable.status_code == 200, readable.text
+            assert readable.json()["cost_model"]["labor_rates"] == {"工程师": "1200.00"}
             forbidden = await client.put(
                 SETTINGS_URL, json={"cost_model": COST_MODEL}, headers=engineer_headers
             )

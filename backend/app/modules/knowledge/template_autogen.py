@@ -475,10 +475,14 @@ def draft_name(kb_name: str, sections: list[dict[str, Any]], document_count: int
     return f"{kb_name} · 历史标书结构模板（{document_count} 份 / {len(sections)} 章）"
 
 
-async def load_source_chunks(
+async def load_source_documents(
     session: AsyncSession, user: CurrentUser, kb_id: UUID
-) -> tuple[list[SourceChunk], int]:
-    """读取该知识库里 case 类/历史标书文档的 chunk。"""
+) -> list[KnowledgeDocument]:
+    """该知识库内符合「历史标书」口径、且当前用户可读的文档。
+
+    判定口径只有这一处：`status=parsed` 且（`kind=case` 或 tags 含「历史标书」）。
+    前端/接口要展示「可参与生成的数量」时必须复用本函数，避免两边各写一份条件后漂移。
+    """
     documents = list(
         (
             await session.execute(
@@ -498,7 +502,26 @@ async def load_source_chunks(
     )
     # 文档级 ACL：KB 写权限不等于可读全部文档；草稿会以 tenant 作用域发布，
     # 未授权文档的标题/结构不得进入派生数据。
-    documents = await filter_documents(session, documents, user, "read")
+    return await filter_documents(session, documents, user, "read")
+
+
+async def template_draft_readiness(
+    session: AsyncSession, user: CurrentUser, kb_id: UUID
+) -> dict[str, int]:
+    """生成结构模板草稿的前置条件现状，供界面在点击前就告知是否满足。"""
+    documents = await load_source_documents(session, user, kb_id)
+    return {
+        "eligible_documents": len(documents),
+        "required_documents": MIN_SOURCE_DOCUMENTS,
+        "required_sections": MIN_SECTIONS,
+    }
+
+
+async def load_source_chunks(
+    session: AsyncSession, user: CurrentUser, kb_id: UUID
+) -> tuple[list[SourceChunk], int]:
+    """读取该知识库里 case 类/历史标书文档的 chunk。"""
+    documents = await load_source_documents(session, user, kb_id)
     if not documents:
         return [], 0
     titles = {document.id: document.title for document in documents}

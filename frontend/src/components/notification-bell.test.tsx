@@ -15,8 +15,8 @@ vi.mock("@/lib/api", () => ({
 }));
 
 vi.mock("next/link", () => ({
-  default: ({ children, href }: { children: ReactNode; href: string }) => (
-    <a href={href}>{children}</a>
+  default: ({ children, href, onClick }: { children: ReactNode; href: string; onClick?: () => void }) => (
+    <a href={href} onClick={onClick}>{children}</a>
   ),
 }));
 
@@ -107,6 +107,26 @@ describe("NotificationBell", () => {
         .mock.calls.find(([path, init]) => path === "/notifications/read" && init?.method === "POST");
       expect(call).toBeDefined();
       expect(JSON.parse(String(call?.[1]?.body))).toEqual({ all: true });
+    });
+  });
+
+  it("marks a notification read when it is opened", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path === "/notifications/unread-count") return { unread: 1 };
+      if (path.startsWith("/notifications?")) return NOTIFICATIONS;
+      return { updated: 1 };
+    });
+    renderBell();
+
+    fireEvent.click(await screen.findByRole("button", { name: "消息中心，1 条未读" }));
+    fireEvent.click(await screen.findByText("订阅「政务云」新增 3 条商机"));
+
+    await waitFor(() => {
+      const call = vi
+        .mocked(apiFetch)
+        .mock.calls.find(([path, init]) => path === "/notifications/read" && init?.method === "POST");
+      expect(call).toBeDefined();
+      expect(JSON.parse(String(call?.[1]?.body))).toEqual({ ids: ["n1"] });
     });
   });
 

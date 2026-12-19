@@ -8,9 +8,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class ProjectCreate(BaseModel):
     opportunity_id: UUID | None = None
+    separate_project: bool = Field(default=False, description="同一商机分包或重投，确认另立项目")
     company_id: UUID | None = None
     name: str | None = Field(default=None, max_length=400)
     code: str | None = None
+    buyer: str | None = Field(default=None, max_length=200)
     bid_deadline: datetime | None = None
 
 
@@ -22,7 +24,7 @@ class ProjectStatusChange(BaseModel):
     随便改会让这些判断失去依据。
     """
 
-    status: Literal["active", "won", "lost"]
+    status: Literal["active", "won", "lost", "cancelled"]
     reason: str | None = Field(default=None, max_length=500)
 
 
@@ -30,6 +32,7 @@ class ProjectUpdate(BaseModel):
     company_id: UUID | None = None
     name: str | None = Field(default=None, max_length=400)
     code: str | None = None
+    buyer: str | None = Field(default=None, max_length=200)
     bid_deadline: datetime | None = None
     internal_deadline: datetime | None = None
     package_code: str | None = Field(default=None, max_length=100)
@@ -39,7 +42,7 @@ class ProjectResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
-    opportunity_id: UUID | None
+    opportunity_id: UUID | None = None
     company_id: UUID | None
     name: str
     code: str | None
@@ -53,6 +56,8 @@ class ProjectResponse(BaseModel):
     template_code: str | None = None
     format_code: str | None = None
     created_at: datetime
+    # 只读派生字段：来自来源商机的行业标签（项目表本身没有行业列，不为此加迁移）。
+    source_industry: list[str] = Field(default_factory=list)
 
 
 class DocumentResponse(BaseModel):
@@ -304,6 +309,7 @@ class ComplianceResponseList(BaseModel):
     total: int
     unresolved: int
     constraint_version: int | None = None
+    prior_confirmed_count: int = 0
 
 
 class ComplianceResponseUpdate(BaseModel):
@@ -317,6 +323,7 @@ class ComplianceResponseBatch(BaseModel):
     response_ids: list[UUID] = Field(min_length=1, max_length=500)
     response_status: ResponseStatus
     response_note: str | None = Field(default=None, max_length=2000)
+    section_ref: str | None = Field(default=None, max_length=100)
 
 
 class ComplianceResponseBatchResult(BaseModel):

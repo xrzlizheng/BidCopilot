@@ -8,7 +8,11 @@ from app.core.errors import ForbiddenError, ValidationAppError
 from app.core.permissions import has_permission
 from app.db.session import get_session
 from app.modules.audit.service import AuditService
-from app.modules.identity.deps import get_current_user, require_permission
+from app.modules.identity.deps import (
+    get_current_user,
+    require_any_permission,
+    require_permission,
+)
 from app.modules.identity.schemas import CurrentUser
 from app.modules.system.pricing_settings import (
     get_pricing_settings,
@@ -79,7 +83,7 @@ async def put_decision_settings(
 
 @router.get("/pricing-settings")
 async def get_pricing_settings_endpoint(
-    user: CurrentUser = Depends(require_permission("tenant:read")),
+    user: CurrentUser = Depends(require_any_permission("tenant:read", "project:read")),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     return await get_pricing_settings(session, user.tenant_id)

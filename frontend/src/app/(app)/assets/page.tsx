@@ -5,10 +5,14 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Building2, Plus, Radar, Scale, Upload } from "lucide-react";
 
 import { Badge, Button, Card, EmptyState, Input, Loading, PageHeader, Select } from "@/components/ui";
+import { useConfirm } from "@/components/confirm-dialog";
 import { CompanyScalePanel } from "@/components/company-scale-panel";
 import { EnterpriseIntelPanel } from "@/components/enterprise-intel-panel";
 import { IntelWatchlistPanel } from "@/components/intel-watchlist-panel";
 import { apiFetch } from "@/lib/api";
+import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { assetSourceLabel } from "@/lib/source-labels";
+import { intelStatusLabel, intelStatusTone } from "@/lib/intel-status";
 import { safeHttpUrl } from "@/lib/safe-html";
 import type {
   AssetItem,
@@ -62,9 +66,14 @@ function detailText(item: AssetItem): string {
 
 export default function AssetsPage() {
   const queryClient = useQueryClient();
+  const confirm = useConfirm();
+  const user = useAuthStore((state) => state.user);
+  const canRead = hasPermission(user?.permissions, "asset:read");
+  const canReadOrg = hasPermission(user?.permissions, "org:read");
   const [kind, setKind] = useState<Kind>("qualifications");
   const [activeTab, setActiveTab] = useState<AssetsTab>("ledger");
   const [showAddForm, setShowAddForm] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [companyId, setCompanyId] = useState("");
   const [orgUnitId, setOrgUnitId] = useState("");
   const [q, setQ] = useState("");
@@ -80,16 +89,19 @@ export default function AssetsPage() {
   const companies = useQuery({
     queryKey: ["companies"],
     queryFn: () => apiFetch<Company[]>("/companies"),
+    enabled: canRead,
   });
   const orgTree = useQuery({
     queryKey: ["org-units"],
     queryFn: () => apiFetch<OrgUnitNode[]>("/org-units/tree"),
+    enabled: canRead && canReadOrg,
   });
   const orgUnits = flattenOrg(orgTree.data ?? []);
   const orgNames = new Map(orgUnits.map((unit) => [unit.id, unit.name]));
   const expiring = useQuery({
     queryKey: ["assets-expiring"],
     queryFn: () => apiFetch<{ items: ExpiringItem[]; total: number }>("/assets/expiring?days=90"),
+    enabled: canRead,
   });
   const assets = useQuery({
     queryKey: ["assets", kind, companyId, q],
@@ -97,7 +109,7 @@ export default function AssetsPage() {
       apiFetch<{ items: AssetItem[]; total: number }>(
         `/assets/${kind}?company_id=${companyId}${q ? `&q=${encodeURIComponent(q)}` : ""}`,
       ),
-    enabled: Boolean(companyId),
+    enabled: canRead && Boolean(companyId),
   });
   const bids = useQuery({
     queryKey: ["company-bids", companyId],
@@ -105,7 +117,7 @@ export default function AssetsPage() {
       apiFetch<{ items: CompanyBid[]; total: number }>(
         `/companies/${companyId}/bids?page_size=10`,
       ),
-    enabled: Boolean(companyId),
+    enabled: canRead && Boolean(companyId),
   });
 
   useEffect(() => {
@@ -148,7 +160,7 @@ export default function AssetsPage() {
         setMessage(`同步失败：${outcome.error.code} ${outcome.error.message}`);
       } else {
         setIntelNotice(
-          `同步完成（${state}）：拉取 ${outcome?.fetched ?? 0} 条，写入 ${result.upserted} 条。`,
+          `同步完成（${intelStatusLabel(state)}）：拉取 ${outcome?.fetched ?? 0} 条，写入 ${result.upserted} 条。`,
         );
       }
       await queryClient.invalidateQueries({ queryKey: ["company-bids", companyId] });
@@ -187,7 +199,7 @@ export default function AssetsPage() {
     if (!companyId) return;
     setMessage(null);
     try {
-      const payload: Record<string, string> = { company_id: companyId };
+      const payload: Record<string, string> = {};
       if (orgUnitId) payload.org_unit_id = orgUnitId;
       const fieldsByKind: Record<Kind, string[]> = {
         qualifications: ["name", "level", "cert_no", "issuer", "valid_from", "valid_to"],
@@ -198,15 +210,72 @@ export default function AssetsPage() {
       for (const field of fieldsByKind[kind]) {
         if (form[field]) payload[field] = form[field];
       }
-      await apiFetch(`/assets/${kind}`, { method: "POST", body: JSON.stringify(payload) });
+      if (editingId) {
+        await apiFetch(`/assets/${kind}/${editingId}`, {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        });
+        setMessage("资产已更新。");
+      } else {
+        await apiFetch(`/assets/${kind}`, {
+          method: "POST",
+          body: JSON.stringify({ ...payload, company_id: companyId }),
+        });
+      }
       setForm(EMPTY_FORM);
+      setEditingId(null);
       setShowAddForm(false);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["assets"] }),
         queryClient.invalidateQueries({ queryKey: ["assets-expiring"] }),
       ]);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "创建资产失败");
+      setMessage(error instanceof Error ? error.message : editingId ? "更新资产失败" : "创建资产失败");
+    }
+  }
+
+  function startEditAsset(item: AssetItem) {
+    const fields = [
+      "name",
+      "level",
+      "cert_no",
+      "issuer",
+      "valid_from",
+      "valid_to",
+      "cert_type",
+      "major",
+      "project_name",
+      "amount",
+      "complete_date",
+      "buyer",
+      "category",
+      "check_item",
+      "status",
+    ];
+    const next: Record<string, string> = { ...EMPTY_FORM };
+    for (const field of fields) {
+      const value = (item as unknown as Record<string, unknown>)[field];
+      next[field] = value === null || value === undefined ? "" : String(value);
+    }
+    setForm(next);
+    setEditingId(item.id);
+    setShowAddForm(true);
+  }
+
+  async function removeAsset(item: AssetItem) {
+    const ok = await confirm({
+      title: "删除该资产？",
+      description: `将从台账删除「${item.name ?? detailText(item) ?? "该记录"}」；已关联到生成/合规的引用不会自动回滚。`,
+      confirmText: "删除资产",
+      tone: "danger",
+    });
+    if (!ok) return;
+    try {
+      await apiFetch(`/assets/${kind}/${item.id}`, { method: "DELETE" });
+      setMessage("资产已删除。");
+      await queryClient.invalidateQueries({ queryKey: ["assets"] });
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "删除资产失败");
     }
   }
 
@@ -233,6 +302,21 @@ export default function AssetsPage() {
     }
   }
 
+  if (!canRead) {
+    return (
+      <>
+        <PageHeader
+          eyebrow="ASSETS / EVIDENCE"
+          title="企业资产"
+          subtitle="资质、人员、业绩、信用四类台账；工商自检与投标历史单独可追溯。"
+        />
+        <Card className="p-6 text-sm text-slate-600">
+          当前账号没有企业资产查看权限（如为平台管理员，请使用客户企业账号进入投标工作区）。
+        </Card>
+      </>
+    );
+  }
+
   return (
     <>
       <PageHeader
@@ -254,6 +338,20 @@ export default function AssetsPage() {
               第 {error.row} 行：{error.message}
             </div>
           ))}
+          {importResult.errors.length > 3 ? (
+            <p className="mt-1 text-xs text-slate-500">
+              仅显示前 3 条，另有 {importResult.errors.length - 3} 条错误。
+            </p>
+          ) : null}
+          {importResult.errors.length > 0 ? (
+            <Button
+              className="mt-2"
+              variant="secondary"
+              onClick={() => downloadImportErrors(importResult.errors)}
+            >
+              下载错误明细（CSV）
+            </Button>
+          ) : null}
         </div>
       ) : null}
 
@@ -385,7 +483,13 @@ export default function AssetsPage() {
                     />
                     <Button
                       variant="secondary"
-                      onClick={() => setShowAddForm((value) => !value)}
+                      onClick={() => {
+                        setShowAddForm((value) => !value);
+                        if (showAddForm) {
+                          setEditingId(null);
+                          setForm(EMPTY_FORM);
+                        }
+                      }}
                     >
                       <Plus size={14} /> {showAddForm ? "收起新增" : `新增${kindsLabel(kind)}`}
                     </Button>
@@ -410,41 +514,193 @@ export default function AssetsPage() {
                     </label>
                     {kind === "qualifications" ? (
                       <>
-                        <Input placeholder="资质名称 *" value={form.name} onChange={(e) => updateForm("name", e.target.value)} required />
-                        <Input placeholder="等级" value={form.level} onChange={(e) => updateForm("level", e.target.value)} />
-                        <Input placeholder="证书编号" value={form.cert_no} onChange={(e) => updateForm("cert_no", e.target.value)} />
-                        <Input placeholder="发证机关" value={form.issuer} onChange={(e) => updateForm("issuer", e.target.value)} />
-                        <Input type="date" value={form.valid_from} onChange={(e) => updateForm("valid_from", e.target.value)} />
-                        <Input type="date" value={form.valid_to} onChange={(e) => updateForm("valid_to", e.target.value)} />
+                        <label className="text-xs text-slate-500">
+                          资质名称 *
+                          <Input
+                            className="mt-1"
+                            placeholder="如：信息系统集成及服务资质"
+                            value={form.name}
+                            onChange={(e) => updateForm("name", e.target.value)}
+                            required
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          等级
+                          <Input
+                            className="mt-1"
+                            placeholder="如：二级"
+                            value={form.level}
+                            onChange={(e) => updateForm("level", e.target.value)}
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          证书编号
+                          <Input
+                            className="mt-1"
+                            value={form.cert_no}
+                            onChange={(e) => updateForm("cert_no", e.target.value)}
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          发证机关
+                          <Input
+                            className="mt-1"
+                            value={form.issuer}
+                            onChange={(e) => updateForm("issuer", e.target.value)}
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          生效日期
+                          <Input
+                            className="mt-1"
+                            type="date"
+                            value={form.valid_from}
+                            onChange={(e) => updateForm("valid_from", e.target.value)}
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          到期日期
+                          <Input
+                            className="mt-1"
+                            type="date"
+                            value={form.valid_to}
+                            onChange={(e) => updateForm("valid_to", e.target.value)}
+                          />
+                        </label>
                       </>
                     ) : null}
                     {kind === "personnel" ? (
                       <>
-                        <Input placeholder="姓名 *" value={form.name} onChange={(e) => updateForm("name", e.target.value)} required />
-                        <Input placeholder="证书类型 *" value={form.cert_type} onChange={(e) => updateForm("cert_type", e.target.value)} required />
-                        <Input placeholder="等级" value={form.level} onChange={(e) => updateForm("level", e.target.value)} />
-                        <Input placeholder="专业" value={form.major} onChange={(e) => updateForm("major", e.target.value)} />
-                        <Input placeholder="证书编号" value={form.cert_no} onChange={(e) => updateForm("cert_no", e.target.value)} />
-                        <Input type="date" value={form.valid_to} onChange={(e) => updateForm("valid_to", e.target.value)} />
+                        <label className="text-xs text-slate-500">
+                          姓名 *
+                          <Input
+                            className="mt-1"
+                            placeholder="如：张三"
+                            value={form.name}
+                            onChange={(e) => updateForm("name", e.target.value)}
+                            required
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          证书类型 *
+                          <Input
+                            className="mt-1"
+                            placeholder="如：PMP"
+                            value={form.cert_type}
+                            onChange={(e) => updateForm("cert_type", e.target.value)}
+                            required
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          等级
+                          <Input
+                            className="mt-1"
+                            value={form.level}
+                            onChange={(e) => updateForm("level", e.target.value)}
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          专业
+                          <Input
+                            className="mt-1"
+                            value={form.major}
+                            onChange={(e) => updateForm("major", e.target.value)}
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          证书编号
+                          <Input
+                            className="mt-1"
+                            value={form.cert_no}
+                            onChange={(e) => updateForm("cert_no", e.target.value)}
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          有效期至
+                          <Input
+                            className="mt-1"
+                            type="date"
+                            value={form.valid_to}
+                            onChange={(e) => updateForm("valid_to", e.target.value)}
+                          />
+                        </label>
                       </>
                     ) : null}
                     {kind === "performances" ? (
                       <>
-                        <Input placeholder="项目名称 *" value={form.project_name} onChange={(e) => updateForm("project_name", e.target.value)} required />
-                        <Input placeholder="合同金额（元）" value={form.amount} onChange={(e) => updateForm("amount", e.target.value)} />
-                        <Input type="date" value={form.complete_date} onChange={(e) => updateForm("complete_date", e.target.value)} />
-                        <Input placeholder="采购人" value={form.buyer} onChange={(e) => updateForm("buyer", e.target.value)} />
-                        <Input placeholder="类别" value={form.category} onChange={(e) => updateForm("category", e.target.value)} />
+                        <label className="text-xs text-slate-500">
+                          项目名称 *
+                          <Input
+                            className="mt-1 w-full"
+                            placeholder="如：某市政务云平台建设项目"
+                            value={form.project_name}
+                            onChange={(e) => updateForm("project_name", e.target.value)}
+                            required
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          合同金额（元）
+                          <Input
+                            className="mt-1 w-full"
+                            type="number"
+                            value={form.amount}
+                            onChange={(e) => updateForm("amount", e.target.value)}
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          完成日期
+                          <Input
+                            className="mt-1 w-full"
+                            type="date"
+                            value={form.complete_date}
+                            onChange={(e) => updateForm("complete_date", e.target.value)}
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          采购人
+                          <Input
+                            className="mt-1 w-full"
+                            value={form.buyer}
+                            onChange={(e) => updateForm("buyer", e.target.value)}
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          类别
+                          <Input
+                            className="mt-1 w-full"
+                            placeholder="如：政务/医疗/教育"
+                            value={form.category}
+                            onChange={(e) => updateForm("category", e.target.value)}
+                          />
+                        </label>
                       </>
                     ) : null}
                     {kind === "credits" ? (
                       <>
-                        <Input placeholder="检查项 *" value={form.check_item} onChange={(e) => updateForm("check_item", e.target.value)} required />
-                        <Input placeholder="状态 *" value={form.status} onChange={(e) => updateForm("status", e.target.value)} required />
+                        <label className="text-xs text-slate-500">
+                          检查项 *
+                          <Input
+                            className="mt-1 w-full"
+                            placeholder="如：失信被执行人"
+                            value={form.check_item}
+                            onChange={(e) => updateForm("check_item", e.target.value)}
+                            required
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">
+                          状态 *
+                          <Input
+                            className="mt-1 w-full"
+                            placeholder="如：正常 / 异常"
+                            value={form.status}
+                            onChange={(e) => updateForm("status", e.target.value)}
+                            required
+                          />
+                        </label>
                       </>
                     ) : null}
                     <div className="sm:col-span-2">
-                      <Button type="submit">新增{kindsLabel(kind)}</Button>
+                      <Button type="submit">{editingId ? "保存修改" : `新增${kindsLabel(kind)}`}</Button>
                     </div>
                   </form>
                 ) : (
@@ -504,13 +760,13 @@ export default function AssetsPage() {
         {!companyId ? (
           <EmptyState text="先选择企业。" />
         ) : (
-          <div className="mt-4 grid gap-4 lg:grid-cols-2">
-            <div className="rounded-xl border border-slate-200 p-4">
+          <div className="mt-4 grid gap-4 2xl:grid-cols-2">
+            <div className="min-w-0 rounded-xl border border-slate-200 p-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-medium">标讯概况</h3>
                 {profile ? (
-                  <Badge tone={profile.status === "ok" ? "green" : "amber"}>
-                    {profile.status}
+                  <Badge tone={intelStatusTone(profile.status)}>
+                    {intelStatusLabel(profile.status)}
                   </Badge>
                 ) : null}
               </div>
@@ -518,7 +774,7 @@ export default function AssetsPage() {
                 <p className="mt-6 text-sm text-slate-500">点击“查询企业概况”读取实时数据。</p>
               ) : profile.status !== "ok" ? (
                 <div className="mt-3 text-sm text-amber-700">
-                  数据源返回 {profile.status}：{profile.error?.message ?? "无可用概况"}
+                  数据源返回 {intelStatusLabel(profile.status)}：{profile.error?.message ?? "无可用概况"}
                 </div>
               ) : profile.entries.length === 0 ? (
                 <EmptyState
@@ -560,7 +816,7 @@ export default function AssetsPage() {
                 ))
               )}
             </div>
-            <div className="rounded-xl border border-slate-200 p-4">
+            <div className="min-w-0 rounded-xl border border-slate-200 p-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-medium">投标/中标历史</h3>
                 {bids.data ? <Badge>{bids.data.total} 条</Badge> : null}
@@ -573,13 +829,13 @@ export default function AssetsPage() {
                 <p className="mt-6 text-sm text-slate-500">暂无本地记录，可点上方按钮同步。</p>
               ) : (
                 <div className="mt-3 overflow-x-auto">
-                  <table className="min-w-full text-sm">
+                  <table className="w-full min-w-[520px] text-sm">
                     <thead className="border-b border-slate-200 text-left text-xs uppercase tracking-wide text-slate-500">
                       <tr>
-                        <th className="py-2 pr-3">日期</th>
-                        <th className="py-2 pr-3">标题</th>
-                        <th className="py-2 pr-3">角色</th>
-                        <th className="py-2">金额</th>
+                        <th className="whitespace-nowrap py-2 pr-3">日期</th>
+                        <th className="whitespace-nowrap py-2 pr-3">标题</th>
+                        <th className="whitespace-nowrap py-2 pr-3">角色</th>
+                        <th className="whitespace-nowrap py-2">金额</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -587,7 +843,7 @@ export default function AssetsPage() {
                         const safeBidUrl = safeHttpUrl(bid.source_url);
                         return (
                         <tr key={bid.id}>
-                          <td className="py-2 pr-3 text-slate-500">
+                          <td className="whitespace-nowrap py-2 pr-3 text-slate-500">
                             {bid.publish_at ? bid.publish_at.slice(0, 10) : "—"}
                           </td>
                           <td className="max-w-[18rem] py-2 pr-3">
@@ -604,12 +860,12 @@ export default function AssetsPage() {
                               bid.title
                             )}
                           </td>
-                          <td className="py-2 pr-3">
+                          <td className="whitespace-nowrap py-2 pr-3">
                             <Badge tone={bid.role === "winner" ? "green" : "slate"}>
                               {roleLabel(bid.role)}
                             </Badge>
                           </td>
-                          <td className="py-2 text-slate-600">
+                          <td className="whitespace-nowrap py-2 text-slate-600">
                             {formatAmount(bid.win_bid_amount ?? bid.budget_amount)}
                           </td>
                         </tr>
@@ -630,7 +886,7 @@ export default function AssetsPage() {
           <EnterpriseIntelPanel
             companyName={currentCompany?.name ?? null}
             title="企业工商自检"
-            description="核验本企业执照信息、信用与集团关联；按次计费，状态原样展示，缓存或空结果不计费。"
+            description="核验本企业执照信息、信用与集团关联；按次计费，状态以中文展示，缓存或空结果不计费。"
           />
           <IntelWatchlistPanel companyName={currentCompany?.name ?? null} />
         </>
@@ -647,40 +903,87 @@ export default function AssetsPage() {
         ) : !assets.data || assets.data.items.length === 0 ? (
           <EmptyState text="当前台账暂无数据，可新增或导入。" />
         ) : (
-          <div className="overflow-x-auto">
-            <table className="min-w-full text-sm">
-              <thead className="border-b border-slate-200 bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
-                <tr>
-                  <th className="px-4 py-3">名称</th>
-                  <th className="px-4 py-3">明细</th>
-                  <th className="px-4 py-3">归属</th>
-                  <th className="px-4 py-3">时间</th>
-                  <th className="px-4 py-3">来源</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {assets.data.items.map((item) => (
-                  <tr key={item.id} className="hover:bg-slate-50">
-                    <td className="px-4 py-3 font-medium">{item.name}</td>
-                    <td className="px-4 py-3 text-slate-600">{detailText(item)}</td>
-                    <td className="px-4 py-3">
-                      <Badge tone={item.org_unit_id ? "amber" : "slate"}>
-                        {item.org_unit_id
-                          ? (orgNames.get(item.org_unit_id) ?? "部门")
-                          : "企业共享"}
-                      </Badge>
-                    </td>
-                    <td className="px-4 py-3 text-slate-600">
-                      {item.valid_to ?? item.complete_date ?? item.checked_at ?? "—"}
-                    </td>
-                    <td className="px-4 py-3">
-                      <Badge tone={item.source === "import" ? "blue" : "slate"}>{item.source}</Badge>
-                    </td>
+          <>
+            <div className="hidden overflow-x-auto md:block">
+              <table className="min-w-full text-sm">
+                <thead className="border-b border-slate-200 bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+                  <tr>
+                    <th className="px-4 py-3">名称</th>
+                    <th className="px-4 py-3">明细</th>
+                    <th className="px-4 py-3">归属</th>
+                    <th className="px-4 py-3">时间</th>
+                    <th className="px-4 py-3">来源</th>
+                    <th className="px-4 py-3">操作</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {assets.data.items.map((item) => (
+                    <tr key={item.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-3 font-medium">{item.name}</td>
+                      <td className="px-4 py-3 text-slate-600">{detailText(item)}</td>
+                      <td className="px-4 py-3">
+                        <Badge tone={item.org_unit_id ? "amber" : "slate"}>
+                          {item.org_unit_id
+                            ? (orgNames.get(item.org_unit_id) ?? "部门")
+                            : "企业共享"}
+                        </Badge>
+                      </td>
+                      <td className="px-4 py-3 text-slate-600">
+                        {item.valid_to ?? item.complete_date ?? item.checked_at ?? "—"}
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge tone={item.source === "import" ? "blue" : "slate"}>
+                          {assetSourceLabel(item.source)}
+                        </Badge>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex gap-2">
+                          <Button variant="ghost" onClick={() => startEditAsset(item)}>
+                            编辑
+                          </Button>
+                          <Button variant="ghost" onClick={() => void removeAsset(item)}>
+                            删除
+                          </Button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {/* 窄屏 6 列表格会被挤压：卡片保留全部字段与操作。 */}
+            <div className="space-y-2 md:hidden" role="region" aria-label="资产台账卡片">
+              {assets.data.items.map((item) => (
+                <article key={`card-${item.id}`} className="rounded-xl border border-slate-200 p-3 text-sm">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <span className="font-medium">{item.name}</span>
+                    <Badge tone={item.source === "import" ? "blue" : "slate"}>
+                      {assetSourceLabel(item.source)}
+                    </Badge>
+                  </div>
+                  {detailText(item) ? (
+                    <p className="mt-1 text-xs text-slate-600">明细：{detailText(item)}</p>
+                  ) : null}
+                  <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <Badge tone={item.org_unit_id ? "amber" : "slate"}>
+                      {item.org_unit_id ? (orgNames.get(item.org_unit_id) ?? "部门") : "企业共享"}
+                    </Badge>
+                    <span>
+                      时间：{item.valid_to ?? item.complete_date ?? item.checked_at ?? "—"}
+                    </span>
+                  </div>
+                  <div className="mt-2 flex gap-2">
+                    <Button variant="ghost" onClick={() => startEditAsset(item)}>
+                      编辑
+                    </Button>
+                    <Button variant="ghost" onClick={() => void removeAsset(item)}>
+                      删除
+                    </Button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </>
         )}
       </Card>
       ) : null}
@@ -691,6 +994,28 @@ export default function AssetsPage() {
 
 function kindsLabel(kind: Kind): string {
   return KINDS.find((item) => item.key === kind)?.label ?? "资产";
+}
+
+/** 导入错误明细 CSV：带 BOM 便于 Excel 直接打开中文。 */
+function downloadImportErrors(
+  errors: { row: number; field: string | null; message: string }[],
+) {
+  const escapeCell = (value: string) => `"${value.replace(/"/g, '""')}"`;
+  const lines = [["行号", "字段", "错误"].map(escapeCell).join(",")];
+  for (const error of errors) {
+    lines.push(
+      [String(error.row), error.field ?? "", error.message].map(escapeCell).join(","),
+    );
+  }
+  const blob = new Blob([`\ufeff${lines.join("\n")}`], {
+    type: "text/csv;charset=utf-8",
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "asset-import-errors.csv";
+  link.click();
+  URL.revokeObjectURL(url);
 }
 
 function roleLabel(role: string): string {

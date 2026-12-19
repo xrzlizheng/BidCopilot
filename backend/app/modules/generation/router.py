@@ -1,7 +1,7 @@
 from io import BytesIO
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -102,11 +102,19 @@ async def _audit(
 @router.post("/projects/{project_id}/outline", response_model=list[SectionResponse])
 async def post_outline(
     project_id: UUID,
+    reset: bool = Query(default=False, description="按当前约束重建大纲；已审批章节会拒绝"),
     user: CurrentUser = Depends(require_permission("project:write")),
     session: AsyncSession = Depends(get_session),
 ) -> list[SectionResponse]:
-    sections = await build_outline(session, user.tenant_id, project_id)
-    await _audit(session, user, "project.outline", "bid_project", str(project_id), {"sections": len(sections)})
+    sections = await build_outline(session, user.tenant_id, project_id, reset=reset)
+    await _audit(
+        session,
+        user,
+        "project.outline",
+        "bid_project",
+        str(project_id),
+        {"sections": len(sections), "reset": reset},
+    )
     return [SectionResponse.model_validate(section) for section in sections]
 
 
@@ -292,6 +300,19 @@ async def post_export(
                 f"偏离 {responses['summary']['deviated']}、不响应 {responses['summary']['not_responded']}）"
             )
         raise ConflictError(f"{detail}；处理后重试，或确认承担风险后强制导出")
+
+    # 导出只包含已审批章节；部分审批时静默导出会让用户以为拿到了完整标书，
+    # 必须显式确认（allow_partial=True）才能只导出已审批章节。
+    sections = await list_sections(session, user.tenant_id, project_id)
+    approved = [section for section in sections if section.status == "approved"]
+    if approved and len(approved) < len(sections) and not body.allow_partial:
+        omitted = [section.title for section in sections if section.status != "approved"]
+        shown = "、".join(omitted[:5]) + (" 等" if len(omitted) > 5 else "")
+        raise ConflictError(
+            f"unapproved_sections: 仅 {len(approved)}/{len(sections)} 章已审批；"
+            f"未审批章节：{shown}。请先审批全部章节，或确认仅导出已审批章节。"
+        )
+
     from app.modules.projects.service import get_latest_constraint
 
     constraint = await get_latest_constraint(session, user.tenant_id, project_id)
@@ -318,6 +339,9 @@ async def post_export(
             "dark_bid": body.dark_bid,
             "filename": filename,
             "forced_past_unresolved": bool(unresolved or unbuilt),
+            "partial_export": len(approved) < len(sections),
+            "sections_exported": len(approved),
+            "sections_total": len(sections),
             "format_findings": format_findings,
             **(branding.audit_fields() if branding else {"brand": None, "brand_logo": False}),
         },

@@ -17,6 +17,8 @@ from app.modules.generation.deps import get_llm_client
 from app.modules.identity.models import Role, Tenant, User, UserRole
 from app.modules.identity.roles import SYSTEM_ROLES
 from app.modules.projects.models import ScoringItem, TenderConstraint, TenderDocument
+from app.modules.tender.deps import get_ocr_provider
+from app.modules.tender.ocr import OcrPage, OcrResult
 
 
 class CaptureLLM:
@@ -294,6 +296,17 @@ async def test_templates_materials_workspace_and_formatted_export() -> None:
             ]
 
             for section in sections:
+                # 空章节不能直接核查（会 422），先写入正文，模拟真实编辑动作。
+                filled = await client.patch(
+                    f"/api/v1/sections/{section['id']}",
+                    json={
+                        "content_json": [
+                            {"type": "paragraph", "text": f"{section['title']}：本节按招标文件要求编制。"}
+                        ]
+                    },
+                    headers=headers,
+                )
+                assert filled.status_code == 200, filled.text
                 check = await client.post(
                     f"/api/v1/sections/{section['id']}/factcheck", headers=headers
                 )
@@ -314,7 +327,7 @@ async def test_templates_materials_workspace_and_formatted_export() -> None:
                 headers=headers,
             )
             assert blocked.status_code == 422
-            assert "approved sections" in blocked.json()["message"]
+            assert "已有审批通过" in blocked.json()["message"]
 
             exported = await client.post(
                 f"/api/v1/projects/{project_id}/export/docx",
@@ -341,3 +354,69 @@ async def test_templates_materials_workspace_and_formatted_export() -> None:
             assert forbidden.status_code == 404
     finally:
         await _cleanup([tenant_id, other_tenant_id])
+
+
+class _StubOcrProvider:
+    name = "stub-ocr"
+
+    async def recognize(self, content: bytes, filename: str, *, max_pages: int) -> OcrResult:
+        return OcrResult(
+            pages=[OcrPage(page_no=1, text="信息安全管理体系认证证书 ISO27001 有效期至2028年。")],
+            tables=[],
+            provider="stub-ocr",
+            structure_used=False,
+        )
+
+
+@pytest.mark.integration
+async def test_knowledge_scanned_pdf_requires_ocr_and_indexes_via_ocr_provider() -> None:
+    """扫描版 PDF 入库知识库：无 OCR 配置时报错 422，配置 OCR 后提取正文并可检索。"""
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    pdf_buffer = BytesIO()
+    writer.write(pdf_buffer)
+    pdf_bytes = pdf_buffer.getvalue()
+
+    tenant_id, email = await _seed_tenant("kb-scanned-pdf")
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            login = await client.post(
+                "/api/v1/auth/login", json={"email": email, "password": "Password123!"}
+            )
+            assert login.status_code == 200, login.text
+            headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+            app.dependency_overrides[get_ocr_provider] = lambda: None
+            rejected = await client.post(
+                "/api/v1/knowledge/documents",
+                files={"file": ("scan-cert.pdf", pdf_bytes, "application/pdf")},
+                data={"title": "扫描资质证书", "kind": "certificate"},
+                headers=headers,
+            )
+            assert rejected.status_code == 422, rejected.text
+            assert "OCR" in rejected.text
+
+            app.dependency_overrides[get_ocr_provider] = lambda: _StubOcrProvider()
+            accepted = await client.post(
+                "/api/v1/knowledge/documents",
+                files={"file": ("scan-cert.pdf", pdf_bytes, "application/pdf")},
+                data={"title": "扫描资质证书", "kind": "certificate"},
+                headers=headers,
+            )
+            assert accepted.status_code == 200, accepted.text
+            doc = accepted.json()
+            assert doc["text_chars"] > 0, doc
+
+            search = await client.get(
+                "/api/v1/knowledge/search",
+                params={"q": "ISO27001"},
+                headers=headers,
+            )
+            assert search.status_code == 200, search.text
+            chunks = search.json()["chunks"]
+            assert any("ISO27001" in chunk["chunk"] for chunk in chunks), chunks
+    finally:
+        app.dependency_overrides.pop(get_ocr_provider, None)
+        await _cleanup([tenant_id])

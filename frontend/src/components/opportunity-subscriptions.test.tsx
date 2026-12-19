@@ -146,6 +146,34 @@ describe("OpportunitySubscriptions", () => {
 
     fireEvent.click(screen.getAllByRole("button", { name: /立即同步/ })[0]);
     await screen.findByText(/立即同步完成：抓取 3 条，新增 2 条/);
-    await screen.findByText(/missing_uid/);
+    await screen.findByText(/公告缺少编号（missing_uid）/);
+  });
+
+  it("同步失败显示中文错误说明并保留原始码", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string, init: RequestInit = {}) => {
+      if (init.method === "POST" && path.endsWith("/run")) {
+        return {
+          id: "r9",
+          status: "failed",
+          rows_fetched: 0,
+          rows_upserted: 0,
+          rows_new: 0,
+          warnings_count: 0,
+          warnings: [],
+          error_code: "rate_limited",
+          error_message: "上游限流，请稍后重试",
+          snapshot_ref: null,
+          gateway_order_no: null,
+          charged: false,
+          created_at: "2026-10-23T10:00:00+00:00",
+          finished_at: "2026-10-23T10:00:05+00:00",
+        };
+      }
+      return SUBSCRIPTIONS;
+    });
+    renderPanel();
+    await screen.findByText("政务云运维");
+    fireEvent.click(screen.getAllByRole("button", { name: /立即同步/ })[0]);
+    expect(await screen.findByText("立即同步失败：请求限流（rate_limited） 上游限流，请稍后重试")).toBeInTheDocument();
   });
 });

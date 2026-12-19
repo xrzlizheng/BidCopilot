@@ -237,7 +237,7 @@ def sanitize_document(document: Any, identity: DarkBidIdentity) -> None:
     props = document.core_properties
     props.author = ""
     props.last_modified_by = ""
-    props.title = "投标文件"
+    props.title = ""
     props.subject = ""
     props.comments = ""
     props.keywords = ""
@@ -254,7 +254,7 @@ def _rewrite_core_xml(data: bytes) -> bytes:
         '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" '
         'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" '
         'xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">'
-        "<dc:title>投标文件</dc:title>"
+        "<dc:title/>"
         "<dc:creator></dc:creator>"
         "<cp:lastModifiedBy></cp:lastModifiedBy>"
         "<cp:revision>1</cp:revision>"
@@ -361,6 +361,7 @@ def audit_docx(data: bytes, identity: DarkBidIdentity) -> list[dict[str, Any]]:
                 )
         elif part == "docProps/core.xml":
             for field, label in (
+                ("dc:title", "标题"),
                 ("dc:creator", "作者"),
                 ("cp:lastModifiedBy", "最后修改者"),
             ):

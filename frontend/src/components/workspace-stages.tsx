@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -14,6 +14,9 @@ import {
 
 import { Badge, Button } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
+import { decisionStatusLabel, decisionStatusTone } from "@/lib/bid-status-labels";
+import { deadlineUrgency, formatDateTime } from "@/lib/datetime";
+import { projectStatusLabel } from "@/lib/project-status";
 import { flashTarget, locateAnchor } from "@/lib/scroll-highlight";
 import type { MaterialItem, Project, WorkspaceInfo } from "@/lib/types";
 
@@ -30,6 +33,8 @@ const TABS: {
   { key: "response", label: "响应与自查", hint: "逐条响应与交标清单", icon: CheckCircle2 },
   { key: "deliver", label: "合规与交付", hint: "预检、合同与结果复盘", icon: AlertTriangle },
 ];
+
+const LATER_BLOCKERS_STORAGE_KEY = "bidcopilot.workspace.later-blockers-expanded";
 
 const TAB_BY_STAGE: Record<string, ProjectWorkspaceTab> = {
   parse: "parse",
@@ -54,7 +59,7 @@ const STATUS_META: Record<string, { label: string; tone: "green" | "amber" | "sl
  * 后端阻断文案（`projects/service.py`）与映射必须一一对应，改文案时同步改这里：
  * - parse:   尚未解析招标文件
  * - compose: 尚未生成大纲
- * - produce: 尚未生成章节 / 尚无审批通过的章节
+ * - produce: 尚未生成章节 / N 个章节还没有正文（… 等） / 尚无审批通过的章节
  * - deliver: 导出前需审批章节 / 尚未运行合规预检
  */
 type BlockerAction = { label: string; tab?: ProjectWorkspaceTab; anchorId?: string };
@@ -86,6 +91,10 @@ const BLOCKER_ACTIONS: { match: RegExp; action: BlockerAction }[] = [
     action: { label: "去跑合规预检", tab: "deliver", anchorId: "compliance-panel" },
   },
   {
+    match: /交标清单/,
+    action: { label: "查看交标清单", tab: "response", anchorId: "readiness-panel" },
+  },
+  {
     match: /回执|交标|递交/,
     action: { label: "去登记交标回执", tab: "response", anchorId: "receipt-panel" },
   },
@@ -100,18 +109,6 @@ function blockerAction(blockers: string[]): BlockerAction {
 }
 
 
-const PROJECT_STATUS: Record<string, string> = {
-  active: "在投",
-  won: "已中标",
-  lost: "未中标",
-};
-
-const DECISION_TONES: Record<string, "green" | "amber" | "rose" | "slate"> = {
-  Go: "green",
-  "Conditional Go": "amber",
-  "No-Go": "rose",
-};
-
 function combineStatus(first?: string, second?: string): string {
   if (first === "done" && second === "done") return "done";
   if (first === "in_progress" || second === "in_progress") return "in_progress";
@@ -125,7 +122,7 @@ function recommendedTab(info: WorkspaceInfo): ProjectWorkspaceTab {
 }
 
 function dateLabel(value: string | null | undefined): string {
-  return value ? value.slice(0, 10) : "未设置";
+  return value ? formatDateTime(value) : "未设置";
 }
 
 export function ProjectStageNav({
@@ -150,18 +147,58 @@ export function ProjectStageNav({
     queryFn: () => apiFetch<MaterialItem[]>(`/projects/${projectId}/materials`),
     retry: false,
   });
+  // 「另有 N 项」是否展开：仅影响摘要展示，不改变阶段逻辑。记忆到 sessionStorage，
+  // 切页签/刷新后不会又折回去。
+  const [showAllLater, setShowAllLater] = useState(false);
+  useEffect(() => {
+    try {
+      setShowAllLater(window.sessionStorage.getItem(LATER_BLOCKERS_STORAGE_KEY) === "1");
+    } catch {
+      // 隐私模式下 sessionStorage 不可用，保持折叠
+    }
+  }, []);
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(LATER_BLOCKERS_STORAGE_KEY, showAllLater ? "1" : "0");
+    } catch {
+      // 忽略写入失败
+    }
+  }, [showAllLater]);
 
+  const urgency = deadlineUrgency(project.bid_deadline, project.status);
+  const overdue = urgency?.level === "overdue";
   useEffect(() => {
     if (!workspace.data || userSelected.current) return;
-    onTabChange(recommendedTab(workspace.data));
-  }, [onTabChange, workspace.data]);
+    onTabChange(overdue ? "parse" : recommendedTab(workspace.data));
+  }, [onTabChange, workspace.data, overdue]);
 
   const counts = (materials.data ?? []).reduce<Record<string, number>>((acc, item) => {
     acc[item.status] = (acc[item.status] ?? 0) + 1;
     return acc;
   }, {});
   const info = workspace.data;
+  // 阶段栏不调用会初始化模板的清单接口；工作区与交付摘要共用只读统计口径。
+  const delivery = info?.stages.find((stage) => stage.key === "deliver");
+  const summary = workspace.isError || workspace.isFetching ? undefined : info?.readiness;
+  const settled = !!summary && summary.total > 0 && summary.blocking_open === 0 && summary.pending === 0 && summary.blocked === 0;
+  const checklistDetail = workspace.isError ? "清单读取失败，请重新核对"
+    : workspace.isFetching ? "正在核对交标清单…"
+    : !summary?.total ? "交标清单待核对"
+    : summary.blocking_open ? `${summary.blocking_open} 个阻断项未关闭`
+    : settled ? "交标清单已核对" : `还有 ${summary.pending + summary.blocked} 项待处理`;
+  const isClosed = project.status === "lost" || project.status === "cancelled";
   const firstOpen = info?.stages.find((stage) => stage.status !== "done");
+  // 后续阶段（不含当前展示的那一个）的阻断摘要：按阶段合并，避免同一阶段
+  // 重复出现多行「合规与交付 · …」。合并后条目数基本 ≤3，折叠很少触发。
+  const laterBlockers = (info?.stages ?? [])
+    .filter((stage) => stage.key !== firstOpen?.key && stage.status !== "done")
+    .filter((stage) => stage.blockers.length > 0)
+    .map((stage) => ({
+      stageKey: stage.key,
+      stageLabel: stage.label,
+      text: stage.blockers.join("；"),
+      count: stage.blockers.length,
+    }));
   const recommend = info ? recommendedTab(info) : "parse";
   const statusByTab: Record<ProjectWorkspaceTab, string> = {
     parse: info?.stages.find((stage) => stage.key === "parse")?.status ?? "pending",
@@ -169,13 +206,8 @@ export function ProjectStageNav({
       info?.stages.find((stage) => stage.key === "compose")?.status,
       info?.stages.find((stage) => stage.key === "produce")?.status,
     ),
-    response:
-      info?.stages.find((stage) => stage.key === "deliver")?.status === "done"
-        ? "done"
-        : (info?.sections_approved ?? 0) > 0
-          ? "in_progress"
-          : "pending",
-    deliver: info?.stages.find((stage) => stage.key === "deliver")?.status ?? "pending",
+    response: settled ? "done" : summary || info?.sections_approved ? "in_progress" : "pending",
+    deliver: delivery?.status === "done" && !settled ? "in_progress" : delivery?.status ?? "pending",
   };
 
   function select(tab: ProjectWorkspaceTab, options?: { scroll?: boolean }) {
@@ -208,11 +240,12 @@ export function ProjectStageNav({
     locateAnchor(anchorId, (target) => {
       target.scrollIntoView({ behavior: "smooth", block: "center" });
       flashTarget(target);
-      // 文件选择框无法程序化唤起，但可以聚焦其所在卡片内的第一个可聚焦控件，
-      // 让键盘用户直接落到「选择文件」。
-      const focusable = target.querySelector<HTMLElement>(
-        'input[type="file"], input, select, textarea, button',
-      );
+      // 文件选择框无法程序化唤起，但可以聚焦它，让键盘用户直接落到「选择文件」。
+      // querySelector 的选择器列表按 DOM 顺序返回首个匹配项，不能把 file 写在前面
+      // 就当作优先匹配；上传卡片里通常还有「文件类型」下拉框，必须分两次查找。
+      const focusable =
+        target.querySelector<HTMLElement>('input[type="file"]') ??
+        target.querySelector<HTMLElement>('input, select, textarea, button');
       focusable?.focus({ preventScroll: true });
     });
   }
@@ -224,38 +257,60 @@ export function ProjectStageNav({
           <Layers3 size={16} className="text-aurora-600" />
           <span className="text-sm font-semibold text-slate-900">项目工作区</span>
           <Badge tone={project.status === "won" ? "green" : project.status === "lost" ? "rose" : "amber"}>
-            {PROJECT_STATUS[project.status] ?? project.status}
+            {projectStatusLabel(project.status)}
           </Badge>
-          {project.decision_status ? (
-            <Badge tone={DECISION_TONES[project.decision_status] ?? "slate"}>
-              {project.decision_status}
+          {project.decision_status && (!overdue || project.decision_status === "No-Go") ? (
+            <Badge tone={decisionStatusTone(project.decision_status)}>
+              {decisionStatusLabel(project.decision_status)}
             </Badge>
           ) : null}
-          <span className="text-xs text-slate-500">
-            投标截止 {dateLabel(project.bid_deadline)}
-            {project.internal_deadline ? ` · 内部截止 ${dateLabel(project.internal_deadline)}` : ""}
+          <span className="inline-flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+            <span>
+              投标截止 {dateLabel(project.bid_deadline)}
+              {project.internal_deadline ? ` · 内部截止 ${dateLabel(project.internal_deadline)}` : ""}
+            </span>
+            {urgency ? <Badge tone={urgency.tone}>{urgency.label}</Badge> : null}
           </span>
         </div>
-        <Button
-          className="h-9"
-          onClick={() => {
-            // 有阻断时，主按钮直接跳到「能解除阻断的那个控件」，而不只是切页签。
-            if (firstOpen?.blockers.length) {
-              goToBlocker(firstOpen.key, blockerAction(firstOpen.blockers));
-            } else {
-              select(recommend);
-            }
-          }}
-          disabled={!info}
-        >
-          {info
-            ? firstOpen?.blockers.length
-              ? `下一步：${blockerAction(firstOpen.blockers).label}`
-              : `继续：${TABS.find((tab) => tab.key === recommend)?.label}`
-            : "加载阶段…"}
-          <ArrowRight size={14} />
-        </Button>
+        {isClosed ? (
+          <span className="rounded-xl bg-slate-100 px-3 py-2 text-xs text-slate-600">
+            历史项目
+          </span>
+        ) : overdue ? (
+          <Button variant="secondary" className="h-9" onClick={() => goToBlocker("parse", {
+            label: "核对延期补遗", tab: "parse", anchorId: "tender-upload",
+          })}>
+            核对延期补遗
+          </Button>
+        ) : (
+          <Button
+            className="h-9"
+            onClick={() => {
+              // 有阻断时，主按钮直接跳到「能解除阻断的那个控件」，而不只是切页签。
+              if (firstOpen?.blockers.length) {
+                goToBlocker(firstOpen.key, blockerAction(firstOpen.blockers));
+              } else {
+                select(recommend);
+              }
+            }}
+            disabled={!info}
+          >
+            {info
+              ? firstOpen?.blockers.length
+                ? `下一步：${blockerAction(firstOpen.blockers).label}`
+                : `继续：${TABS.find((tab) => tab.key === recommend)?.label}`
+              : "加载阶段…"}
+            <ArrowRight size={14} />
+          </Button>
+        )}
       </div>
+
+      {isClosed ? (
+        <p className="mt-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs text-slate-600">
+           项目已结束（{projectStatusLabel(project.status)}）。阶段与阻断信息仅供历史查看；
+          如需继续投标，请先在下方「项目状态」中重新激活。
+        </p>
+      ) : null}
 
       {workspace.isError ? (
         <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-rose-200/80 bg-rose-50/70 px-3 py-2 text-xs text-rose-700">
@@ -287,8 +342,8 @@ export function ProjectStageNav({
                   ? `${info.sections_total} 个章节 · ${info.sections_approved} 个已审批`
                   : "模板、大纲与章节"
                 : tab.key === "response"
-                  ? "逐条确认；未处理会拦导出"
-                  : info?.stages.find((stage) => stage.key === "deliver")?.detail ?? "预检、合同与复盘";
+                  ? checklistDetail
+                  : delivery?.detail ?? "预检、合同与复盘";
           return (
             <button
               key={tab.key}
@@ -308,13 +363,17 @@ export function ProjectStageNav({
                 </span>
                 <Badge tone={status.tone}>{status.label}</Badge>
               </div>
-              <p className="mt-1 truncate text-[11px] text-slate-500">{detail}</p>
+              <p className={`mt-1 text-[11px] ${tab.key === "response" && summary?.blocking_open ? "font-medium text-rose-700" : "text-slate-500"}`}>{detail}</p>
             </button>
           );
         })}
       </div>
 
-      {firstOpen?.blockers.length ? (
+      {overdue ? (
+        <p className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          投标截止时间已过。若有正式延期，请上传最新补遗并重新生成决策；否则请勿继续投标。
+        </p>
+      ) : !isClosed && firstOpen?.blockers.length ? (
         <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
           <AlertTriangle size={14} className="shrink-0" />
           <span className="min-w-0 flex-1">
@@ -329,6 +388,37 @@ export function ProjectStageNav({
             {blockerAction(firstOpen.blockers).label}
             <ArrowRight size={12} />
           </Button>
+        </div>
+      ) : null}
+
+      {/* 阶段条只讲「当前该做什么」；后面阶段的阻断容易被挡住视线，
+          这里补一行可点击摘要，让用户能直接跳去处理后续阻断。 */}
+      {!isClosed && !overdue && laterBlockers.length ? (
+        <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500">
+          <span className="text-slate-400">后续待处理：</span>
+          {laterBlockers.slice(0, showAllLater ? laterBlockers.length : 2).map((item) => (
+            <button
+              key={`${item.stageKey}-${item.text}`}
+              type="button"
+              // 不做单行截断：触屏没有 hover，截断后用户看不到全文；
+              // 摘要本身只有 11px，多换一行比丢信息更划算。
+              className="text-left text-slate-500 underline decoration-slate-300 underline-offset-2 hover:text-electric-600"
+              onClick={() => goToBlocker(item.stageKey, blockerAction([item.text]))}
+              title={`${item.stageLabel} · ${item.text}`}
+            >
+              {item.stageLabel} · {item.text}
+              {item.count > 1 ? <span className="ml-1 text-slate-400">（{item.count} 项）</span> : null}
+            </button>
+          ))}
+          {laterBlockers.length > 2 ? (
+            <button
+              type="button"
+              className="text-left text-slate-400 underline decoration-dotted underline-offset-2 hover:text-electric-600"
+              onClick={() => setShowAllLater((value) => !value)}
+            >
+              {showAllLater ? "收起" : `另有 ${laterBlockers.length - 2} 项`}
+            </button>
+          ) : null}
         </div>
       ) : null}
 

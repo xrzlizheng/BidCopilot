@@ -174,4 +174,97 @@ describe("SettingsPage 模型配置错误消息归属", () => {
     // 模型卡片不在本页签，改密提示不会串过去
     expect(screen.queryByRole("heading", { name: "AI 模型配置" })).toBeNull();
   });
+
+  it("模型保存成功使用成功色调，不显示为错误", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string, init: RequestInit = {}) => {
+      if (path === "/system/model-configs") return MODELS;
+      if (path === "/system/model-configs/personal") return PERSONAL;
+      if (path === "/system/model-policy")
+        return { byok_enabled: false, allow_personal_key_for_enterprise_data: false };
+      if (init.method === "PATCH") return { ...MODELS[0], model: "deepseek-pro" };
+      return {};
+    });
+    renderPage();
+
+    fireEvent.click(await screen.findByRole("button", { name: /AI 模型/ }));
+    await screen.findAllByPlaceholderText("模型名，例如 deepseek-flash");
+    const modelCard = cardOf("AI 模型配置");
+    fireEvent.click(within(modelCard).getByRole("button", { name: "保存主模型" }));
+
+    const message = await screen.findByText("主模型配置已保存。");
+    expect(message).toHaveClass("text-emerald-700");
+    expect(message).not.toHaveClass("text-rose-600");
+  });
+
+  it("API 令牌范围与 Webhook 事件显示中文标签", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path === "/system/model-configs") return MODELS;
+      if (path === "/system/model-configs/personal") return PERSONAL;
+      if (path === "/system/model-policy")
+        return { byok_enabled: false, allow_personal_key_for_enterprise_data: false };
+      if (path === "/api-tokens") {
+        return [
+          {
+            id: "t1",
+            name: "投标系统集成",
+            token_prefix: "bcp_test",
+            scopes: ["project:read", "project:write"],
+            created_by: "u1",
+            created_at: "2026-12-15T00:00:00Z",
+            expires_at: null,
+            last_used_at: null,
+            revoked_at: null,
+          },
+        ];
+      }
+      if (path === "/webhooks") {
+        return [
+          {
+            id: "w1",
+            url: "https://example.com/webhook",
+            events: ["project.status.changed"],
+            enabled: true,
+            created_by: "u1",
+            created_at: "2026-12-15T00:00:00Z",
+          },
+        ];
+      }
+      if (path === "/notifications/channels") return [];
+      return {};
+    });
+    renderPage();
+
+    fireEvent.click(await screen.findByRole("button", { name: /开放 API/ }));
+    expect(await screen.findByText(/范围：查看项目、编辑项目/)).toBeInTheDocument();
+    expect(screen.getAllByText("项目状态变更").length).toBeGreaterThan(0);
+    expect(screen.queryByText("project:read")).toBeNull();
+    expect(screen.getByTitle("project.status.changed")).toHaveTextContent("项目状态变更");
+  });
+
+  it("通知渠道显示启用或停用状态", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path === "/system/model-configs") return MODELS;
+      if (path === "/system/model-configs/personal") return PERSONAL;
+      if (path === "/system/model-policy")
+        return { byok_enabled: false, allow_personal_key_for_enterprise_data: false };
+      if (path === "/notifications/channels") {
+        return [
+          {
+            id: "c1",
+            kind: "wechat",
+            target: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test",
+            label: "投标部群",
+            enabled: false,
+          },
+        ];
+      }
+      return {};
+    });
+    renderPage();
+
+    fireEvent.click(await screen.findByRole("button", { name: /通知渠道/ }));
+    const card = cardOf("通知渠道");
+    expect(await within(card).findByText("停用")).toBeInTheDocument();
+    expect(within(card).getAllByText("企业微信").length).toBeGreaterThan(0);
+  });
 });

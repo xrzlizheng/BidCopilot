@@ -1,18 +1,21 @@
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import hash_password
+from app.core.time import CST
 from app.modules.assets.domain import asset_dedup_key
 from app.modules.assets.models import Company, Credit, Performance, Personnel, Qualification
 from app.modules.generation.models import BidSection
 from app.modules.identity.models import Role, Tenant, User, UserRole
 from app.modules.identity.roles import SYSTEM_ROLES
-from app.modules.opportunities.models import Opportunity  # noqa: F401  (register FK target)
+from app.modules.opportunities.models import Opportunity
+from app.modules.opportunities.repository import OpportunityRepository
 from app.modules.org.models import OrgUnit  # noqa: F401  (register FK target)
 from app.modules.projects.models import (
     BidProject,
@@ -25,6 +28,7 @@ from app.modules.projects.models import (
 DEMO_COMPANY = "演示系统集成有限公司"
 DEMO_PROJECT = "某市政务云系统集成项目"
 DEMO_LOST_PROJECT = "某区视频监控运维项目"
+DEMO_ACTIVE_PROJECT = "某市智慧交通数据中台建设项目"
 
 
 @dataclass(frozen=True)
@@ -459,6 +463,121 @@ async def _ensure_result(
     )
 
 
+async def _ensure_demo_opportunities(session: AsyncSession, tenant_id: UUID) -> None:
+    """演示商机：机会中心空着会让新用户以为功能没做完。
+
+    以 source=demo + 固定 dedup_key 幂等；已存在则跳过，不覆盖用户改动。
+    """
+    now = datetime.now(UTC)
+    deadline = (now.astimezone(CST) + timedelta(days=12)).replace(hour=9, minute=30, second=0, microsecond=0)
+    code = "SZJT-2026-0815-02"
+    samples: list[dict[str, Any]] = [
+        {
+            "dedup_key": "demo-opportunity-1",
+            "title": "某市智慧交通数据中台建设项目（二期）招标公告",
+            "project_code": code,
+            "project_name": "某市智慧交通数据中台建设项目（二期）",
+            "buyer": "某市交通运输局",
+            "region": "广东",
+            "industry": ["IT信息化", "交通"],
+            "budget_amount": Decimal("4800000"),
+            "info_type": "tender",
+            "publish_at": now - timedelta(days=3),
+            "bid_deadline": deadline,
+            "detail_status": "full",
+            "content_text": (
+                "某市智慧交通数据中台建设项目（二期）招标公告\n\n"
+                f"招标编号：{code}\n"
+                "采购人：某市交通运输局\n"
+                "预算金额：人民币 480 万元（最高限价）\n"
+                "投标截止时间：{deadline:%Y年%m月%d日 %H:%M}\n\n"
+                "一、项目概况\n"
+                "建设交通数据中台，含数据汇聚、治理、共享交换与可视化分析；"
+                "需对接既有交通信号、卡口与公交调度系统。\n\n"
+                "二、资格要求\n"
+                "1. 具有独立承担民事责任的能力，提供有效营业执照；\n"
+                "2. 具备信息系统集成及服务资质二级及以上；\n"
+                "3. 拟派项目经理须具备 PMP 证书，且不少于 1 名。\n\n"
+                "三、评标办法\n"
+                "采用综合评分法：技术方案 40 分、商务 20 分、价格 40 分。\n"
+            ),
+        },
+        {
+            "dedup_key": "demo-opportunity-2",
+            "title": "某区政务云运维服务采购项目招标公告",
+            "project_code": "ZWY-2026-1102",
+            "project_name": "某区政务云运维服务采购项目",
+            "buyer": "某区政务服务和数据管理局",
+            "region": "广东",
+            "industry": ["IT信息化", "政务"],
+            "budget_amount": Decimal("2600000"),
+            "info_type": "tender",
+            "publish_at": now - timedelta(days=1),
+            "bid_deadline": None,
+            "detail_status": "list_only",
+            "content_text": None,
+        },
+        {
+            "dedup_key": "demo-opportunity-3",
+            "title": "某市第一人民医院信息系统升级改造项目",
+            "project_code": "YYXX-2026-0309",
+            "project_name": "某市第一人民医院信息系统升级改造项目",
+            "buyer": "某市第一人民医院",
+            "region": "广东",
+            "industry": ["IT信息化", "医疗"],
+            "budget_amount": Decimal("1200000"),
+            "info_type": "tender",
+            "publish_at": now - timedelta(days=5),
+            "bid_deadline": None,
+            "detail_status": "list_only",
+            "content_text": None,
+        },
+    ]
+    existing_rows = {
+        row.dedup_key: row
+        for row in (
+            await session.execute(
+                OpportunityRepository(session, tenant_id).scoped(select(Opportunity)).where(Opportunity.source == "demo")
+            )
+        )
+        .scalars()
+        .all()
+    }
+    for sample in samples:
+        row = existing_rows.get(sample["dedup_key"])
+        if row is not None:
+            # 只补缺失的详情正文，不覆盖用户对演示数据的修改。
+            if sample["content_text"] and not row.content_text and row.project_code == code and row.bid_deadline:
+                row.content_text = sample["content_text"].format(deadline=row.bid_deadline.astimezone(CST))
+                row.detail_status = sample["detail_status"]
+                row.content_fetched_at = now
+            continue
+        session.add(
+            Opportunity(
+                tenant_id=tenant_id,
+                source="demo",
+                source_id=sample["dedup_key"],
+                dedup_key=sample["dedup_key"],
+                title=sample["title"],
+                project_code=sample["project_code"],
+                project_name=sample["project_name"],
+                buyer=sample["buyer"],
+                region=sample["region"],
+                industry=sample["industry"],
+                budget_amount=sample["budget_amount"],
+                publish_at=sample["publish_at"],
+                bid_deadline=sample["bid_deadline"],
+                info_type=sample["info_type"],
+                detail_status=sample["detail_status"],
+                confidence="high",
+                content_text=sample["content_text"].format(deadline=sample["bid_deadline"]) if sample["content_text"] else None,
+                content_fetched_at=now if sample["content_text"] else None,
+                fetched_at=now,
+            )
+        )
+    await session.flush()
+
+
 async def seed_demo(
     session: AsyncSession,
     *,
@@ -524,11 +643,22 @@ async def seed_demo(
         competitor="某本地集成商",
         notes="报价高于对手约8%，技术分接近。",
     )
+    active = await _ensure_project(
+        session,
+        tenant_id=tenant.id,
+        company_id=company.id,
+        name=DEMO_ACTIVE_PROJECT,
+        code="SZJT-2026-0815",
+        buyer="某市交通运输局",
+        deadline=datetime.now(UTC) + timedelta(days=21),
+        status="active",
+    )
+    await _ensure_demo_opportunities(session, tenant.id)
     await session.commit()
     return DemoSeedResult(
         tenant_id=tenant.id,
         tenant_slug=tenant.slug,
         email=email,
         company_id=company.id,
-        project_ids=[won.id, lost.id],
+        project_ids=[won.id, lost.id, active.id],
     )

@@ -2,13 +2,13 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ForbiddenError, NotFoundError, ValidationAppError
 from app.modules.audit.service import AuditService
 from app.modules.compliance.access_service import active_break_glass_resource_ids
-from app.modules.compliance.models import ComplianceReport
+from app.modules.compliance.models import ComplianceReport, Finding
 from app.modules.generation.models import BidSection
 from app.modules.generation.service import build_outline
 from app.modules.identity.schemas import CurrentUser
@@ -29,6 +29,8 @@ from app.modules.knowledge.template_access import (
     template_visibility_conditions,
 )
 from app.modules.projects.models import BidProject
+from app.modules.projects.readiness import workspace_readiness
+from app.modules.projects.schemas import ReadinessSummary
 from app.modules.projects.service import (
     get_latest_constraint,
     get_project,
@@ -186,7 +188,7 @@ async def create_pack(
     _validate_content(body.category, body.content_json)
     scope = body.scope or ("tenant" if can_manage_templates(user) else "personal")
     if scope == "tenant" and not can_manage_templates(user):
-        raise ForbiddenError("missing permission: template:publish")
+        raise ForbiddenError("缺少权限：template:publish")
     if scope == "tenant" and CLEARANCE_RANK.get(body.classification, 99) > CLEARANCE_RANK.get(
         user.clearance, 0
     ):
@@ -253,7 +255,7 @@ async def update_pack(
     if pack.scope == "personal" and pack.owner_id != user.id:
         raise NotFoundError()
     if pack.scope == "tenant" and not can_manage_templates(user):
-        raise ForbiddenError("missing permission: template:publish")
+        raise ForbiddenError("缺少权限：template:publish")
     if body.name is not None:
         pack.name = body.name
     if body.description is not None:
@@ -265,7 +267,7 @@ async def update_pack(
         pack.enabled = body.enabled
     if body.status is not None:
         if body.status == "published" and not can_manage_templates(user):
-            raise ForbiddenError("missing permission: template:publish")
+            raise ForbiddenError("缺少权限：template:publish")
         pack.status = body.status
         if body.status == "published":
             pack.published_by = user.id
@@ -421,6 +423,22 @@ async def list_materials(
     return result
 
 
+def build_produce_blockers(sections: list[BidSection]) -> list[str]:
+    """「生成与核查」阶段的阻断项：空章节无法核查/审批，必须显式列出。"""
+    blockers: list[str] = []
+    if not sections:
+        blockers.append("尚未生成章节")
+        return blockers
+    empty_titles = [
+        section.title for section in sections if not (section.content_text or "").strip()
+    ]
+    if empty_titles:
+        blockers.append(f"{len(empty_titles)} 个章节还没有正文（{empty_titles[0]} 等）")
+    if not any(section.status == "approved" for section in sections):
+        blockers.append("尚无审批通过的章节")
+    return blockers
+
+
 async def workspace(
     session: AsyncSession, user: CurrentUser, project_id: UUID
 ) -> WorkspaceResponse:
@@ -454,6 +472,22 @@ async def workspace(
             .limit(1)
         )
     ).scalar_one_or_none()
+    open_hard = 0
+    if report is not None:
+        open_hard = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(Finding)
+                    .where(
+                        Finding.tenant_id == tenant_id,
+                        Finding.report_id == report.id,
+                        Finding.severity == "high",
+                        Finding.status == "open",
+                    )
+                )
+            ).scalar_one()
+        )
     template = (
         await get_pack(session, user, project.template_code) if project.template_code else None
     )
@@ -462,23 +496,44 @@ async def workspace(
     )
 
     parse_blockers = [] if constraint else ["尚未解析招标文件"]
+    # 「解析与决策」阶段除了约束集，还要求形成投标决策；否则阶段会一直停在
+    # in_progress 却没有任何阻断说明，用户不知道下一步该做什么。
+    if (
+        constraint
+        and not project.decision_status
+        and project.status not in {"won", "lost", "cancelled"}
+    ):
+        parse_blockers.append("尚未形成投标决策")
     compose_blockers = [] if sections else ["尚未生成大纲"]
-    produce_blockers = []
-    if not sections:
-        produce_blockers.append("尚未生成章节")
-    if approved == 0:
-        produce_blockers.append("尚无审批通过的章节")
+    produce_blockers = build_produce_blockers(sections)
     deliver_blockers = []
-    if approved == 0:
+    if approved < len(sections) or not sections:
         deliver_blockers.append("导出前需审批章节")
     if report is None:
         deliver_blockers.append("尚未运行合规预检")
+    elif open_hard:
+        deliver_blockers.append(f"合规预检仍有 {open_hard} 条 HARD 未处置")
+    summary = await workspace_readiness(session, tenant_id, project_id)
+    checks_passed = not deliver_blockers
+    if checks_passed:
+        if not summary or not summary["total"]:
+            deliver_blockers.append("交标清单待核对")
+        elif summary["blocking_open"]:
+            deliver_blockers.append(f"交标清单还有 {summary['blocking_open']} 个阻断项未关闭")
+        elif summary["pending"] or summary["blocked"]:
+            deliver_blockers.append("交标清单还有待处理项")
+    delivery_ready = not deliver_blockers
 
     stages = [
         WorkspaceStage(
             key="parse",
             label="解析与决策",
-            status="done" if constraint and project.decision_status else "in_progress",
+            # 已中标/已失标是终态，决策已无意义；此时只要约束集存在就算完成，
+            # 否则顶部会一直提示“继续：解析与决策”。
+            status="done"
+            if constraint
+            and (project.decision_status or project.status in {"won", "lost", "cancelled"})
+            else "in_progress",
             detail="约束集已生成" if constraint else "等待上传招标文件",
             blockers=parse_blockers,
         ),
@@ -504,16 +559,25 @@ async def workspace(
             key="deliver",
             label="合规与交付",
             status="done"
-            if report and approved > 0
+            if delivery_ready
             else "in_progress"
-            if approved > 0
+            if (report is not None or approved > 0)
             else "pending",
-            detail="可进行合规预检与导出" if report and approved > 0 else "等待审批与预检",
+            detail=(
+                "交标前仍须人工复核"
+                if delivery_ready
+                else "预检通过不代表交标就绪"
+                if checks_passed
+                else f"预检完成，仍有 {open_hard} 条 HARD 待处置"
+                if report is not None and open_hard
+                else "等待审批与预检"
+            ),
             blockers=deliver_blockers,
         ),
     ]
     return WorkspaceResponse(
         project_id=project.id,
+        readiness=ReadinessSummary.model_validate(summary) if summary is not None else None,
         template_code=project.template_code,
         format_code=project.format_code,
         template_name=template.name if template else None,

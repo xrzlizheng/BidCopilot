@@ -1,3 +1,4 @@
+import contextlib
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -45,6 +46,7 @@ class ComplianceContext:
     kb_texts: list[str] = field(default_factory=list)
     cost_model: dict[str, Any] = field(default_factory=dict)
     final_assembly: dict[str, Any] = field(default_factory=dict)
+    latest_quote_amount: Any = None
 
 
 def _finding(
@@ -215,13 +217,26 @@ def _check_format_font(rule: Rule, context: ComplianceContext) -> list[dict[str,
     actual = {run.font.name for run in _docx_runs(context.docx_document) if run.font.name}
     if actual & set(expected):
         return []
+    # 没有显式字体通常是因为项目未选格式模板（导出件会走默认样式），
+    # 这时说「不一致」会让人以为自己设置过字体又设错了。
+    if not actual:
+        return [
+            _finding(
+                rule,
+                message="正文未设置字体（项目未选格式模板时导出件不会显式指定字体）",
+                location={"scope": "docx"},
+                expected="、".join(expected),
+                actual="未设置任何字体",
+                suggestion="先在「模板与技能」选格式模板，或导出后手工设置字体再预检。",
+            )
+        ]
     return [
         _finding(
             rule,
             message="正文字体与招标要求不一致",
             location={"scope": "docx"},
             expected="、".join(expected),
-            actual="、".join(sorted(actual)) or "未显式设置",
+            actual="、".join(sorted(actual)),
             suggestion="按招标文件格式要求设置正文字体后重新导出。",
         )
     ]
@@ -238,13 +253,24 @@ def _check_format_size(rule: Rule, context: ComplianceContext) -> list[dict[str,
     }
     if any(abs(size - expected_size) < 0.1 for size in actual for expected_size in expected):
         return []
+    if not actual:
+        return [
+            _finding(
+                rule,
+                message="正文未设置字号（项目未选格式模板时导出件不会显式指定字号）",
+                location={"scope": "docx"},
+                expected="、".join(f"{size}pt" for size in expected),
+                actual="未设置任何字号",
+                suggestion="先在「模板与技能」选格式模板，或导出后手工设置字号再预检。",
+            )
+        ]
     return [
         _finding(
             rule,
             message="正文字号与招标要求不一致",
             location={"scope": "docx"},
             expected="、".join(f"{size}pt" for size in expected),
-            actual="、".join(f"{size}pt" for size in sorted(actual)) or "未显式设置",
+            actual="、".join(f"{size}pt" for size in sorted(actual)),
             suggestion="按招标文件格式要求设置正文字号后重新导出。",
         )
     ]
@@ -693,6 +719,12 @@ def _extract_bid_price(context: ComplianceContext) -> float | None:
         if amount is None:
             continue
         return amount * 10000 if match.group(2) == "万元" else amount
+    latest_quote = getattr(context, "latest_quote_amount", None)
+    if latest_quote is not None:
+        try:
+            return float(latest_quote)
+        except (TypeError, ValueError):
+            return None
     return None
 
 
@@ -704,9 +736,21 @@ def _budget_amount(context: ComplianceContext) -> float | None:
 
 
 def _check_price_over_budget(rule: Rule, context: ComplianceContext) -> list[dict[str, Any]]:
-    bid = _extract_bid_price(context)
     budget = _budget_amount(context)
-    if bid is None or budget is None or bid <= budget:
+    if budget is None:
+        return []
+    candidates: list[float] = []
+    extracted = _extract_bid_price(context)
+    if extracted is not None:
+        candidates.append(extracted)
+    latest_quote = getattr(context, "latest_quote_amount", None)
+    if latest_quote is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            candidates.append(float(latest_quote))
+    if not candidates:
+        return []
+    bid = max(candidates)
+    if bid <= budget:
         return []
     return [
         _finding(

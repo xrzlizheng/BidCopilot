@@ -3,7 +3,7 @@ import time
 
 from redis.asyncio import Redis
 
-from app.config import get_settings
+from app.db.redis import get_redis_client
 
 logger = logging.getLogger("bidcopilot.auth.refresh_store")
 
@@ -14,13 +14,7 @@ REPLAY_GRACE_SECONDS = 60
 
 
 def _client() -> Redis:
-    settings = get_settings()
-    return Redis.from_url(
-        settings.REDIS_URL,
-        socket_connect_timeout=1,
-        socket_timeout=1,
-        decode_responses=True,
-    )
+    return get_redis_client()
 
 
 async def consume_refresh_jti(jti: str, ttl_seconds: int) -> str:
@@ -31,18 +25,15 @@ async def consume_refresh_jti(jti: str, ttl_seconds: int) -> str:
     """
     try:
         client = _client()
-        try:
-            key = _REPLAY_PREFIX + jti
-            stored = await client.set(
-                key, str(int(time.time())), nx=True, ex=max(int(ttl_seconds), 1)
-            )
-            if stored:
-                return "fresh"
-            raw = await client.get(key)
-            age = time.time() - int(raw) if raw else REPLAY_GRACE_SECONDS + 1
-            return "replay" if age <= REPLAY_GRACE_SECONDS else "replay_old"
-        finally:
-            await client.aclose()
+        key = _REPLAY_PREFIX + jti
+        stored = await client.set(
+            key, str(int(time.time())), nx=True, ex=max(int(ttl_seconds), 1)
+        )
+        if stored:
+            return "fresh"
+        raw = await client.get(key)
+        age = time.time() - int(raw) if raw else REPLAY_GRACE_SECONDS + 1
+        return "replay" if age <= REPLAY_GRACE_SECONDS else "replay_old"
     except Exception:
         logger.warning("refresh replay store unavailable", exc_info=True)
         return "unavailable"

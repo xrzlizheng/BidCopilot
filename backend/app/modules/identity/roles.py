@@ -50,6 +50,7 @@ SYSTEM_ROLES: dict[str, RoleSpec] = {
             "template:write",
             "model:use",
             "org:read",
+            "compliance:export",
         ],
     },
     "bid_engineer": {

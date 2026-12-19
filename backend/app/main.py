@@ -3,12 +3,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from redis.asyncio import Redis
 from sqlalchemy import text
 
 from app.config import get_settings
 from app.core.errors import AppError
 from app.core.logging import configure_logging
+from app.db.redis import close_redis_client, get_redis_client
 from app.db.session import engine
 from app.modules.assets.router import router as assets_router
 from app.modules.audit.router import router as audit_router
@@ -59,6 +59,7 @@ async def lifespan(_: FastAPI):
     yield
     if scheduler is not None:
         scheduler.shutdown(wait=False)
+    await close_redis_client()
     await engine.dispose()
 
 
@@ -126,16 +127,8 @@ async def readyz() -> JSONResponse:
         checks["database"] = "unavailable"
 
     try:
-        client = Redis.from_url(
-            settings.REDIS_URL,
-            socket_connect_timeout=2,
-            socket_timeout=2,
-            decode_responses=True,
-        )
-        try:
-            await client.ping()
-        finally:
-            await client.aclose()
+        client = get_redis_client()
+        await client.ping()
         checks["redis"] = "ok"
     except Exception:
         checks["redis"] = "unavailable"

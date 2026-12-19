@@ -7,6 +7,7 @@ import { Badge, Button, Card, EmptyState, Input, Loading, Select } from "@/compo
 import { useConfirm } from "@/components/confirm-dialog";
 import { apiFetch, apiFetchBlob } from "@/lib/api";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { formatDateTime } from "@/lib/datetime";
 
 type ReceiptAttachment = {
   id: string;
@@ -82,8 +83,10 @@ export function SubmissionReceiptPanel({ projectId }: { projectId: string }) {
     queryFn: () => apiFetch<Receipt[]>(`/projects/${projectId}/submission-receipts`),
   });
 
-  const refresh = () =>
+  const refresh = () => {
     queryClient.invalidateQueries({ queryKey: ["submission-receipts", projectId] });
+    queryClient.invalidateQueries({ queryKey: ["delivery-summary", projectId] });
+  };
 
   const create = useMutation({
     mutationFn: () =>
@@ -228,12 +231,15 @@ export function SubmissionReceiptPanel({ projectId }: { projectId: string }) {
                   {receipt.receipt_no ? ` · ${receipt.receipt_no}` : ""}
                 </span>
                 <span className="text-slate-500">
-                  {receipt.submitted_at.slice(0, 16).replace("T", " ")}
+                  {formatDateTime(receipt.submitted_at)}
+                  {receipt.attachments && receipt.attachments.length > 0 ? (
+                    <span className="ml-2 text-slate-400">附件 {receipt.attachments.length}</span>
+                  ) : null}
                 </span>
               </div>
               <p className="mt-1 text-slate-500">
                 快照：共 {receipt.checklist_summary.total ?? 0} 项 · 完成{" "}
-                {receipt.checklist_summary.done ?? 0} · 阻断未闭环{" "}
+                {receipt.checklist_summary.done ?? 0} · 阻断项未关闭{" "}
                 {receipt.checklist_summary.blocking_open ?? 0} · 完成率{" "}
                 {Math.round((receipt.checklist_summary.completion_rate ?? 0) * 100)}%
               </p>

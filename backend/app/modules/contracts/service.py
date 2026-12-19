@@ -48,6 +48,16 @@ EXCERPT_MAX = 80
 
 DISCLAIMER = "规则与启发式审查结果，非法律意见，请结合法务复核"
 LAW_46 = "《中华人民共和国招标投标法》第四十六条：招标人和中标人不得再行订立背离合同实质性内容的其他协议"
+
+# 合同一致性只核对"会写进合同"的要求：投标流程/暗标/资格/业绩类要求
+# 本来就不会出现在合同条款里，逐条比对只会制造噪声。
+CONTRACT_IRRELEVANT_REQUIREMENT = re.compile(
+    r"(暗标|投标文件|评标|开标|投标函|资格证明文件|密封|递交|投标截止|投标报价|资质|资格|业绩|信用)"
+)
+CONTRACT_RELEVANT_REQUIREMENT = re.compile(
+    r"(合同|付款|支付|价款|报价|价格|预算|工期|交付|验收|质保|保修|违约|保证金|发票|税|服务期|售后|驻场|培训|保密|知识产权|争议)"
+)
+CONTRACT_RELEVANT_TIMELINE = re.compile(r"(工期|交付|完成|履约|服务期|质保|验收)")
 LAW_60 = "《中华人民共和国招标投标法实施条例》：履约保证金不得超过中标合同金额的 10%"
 
 CLAUSE_HEADER = re.compile(
@@ -313,7 +323,7 @@ _PLACEHOLDER_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"_{2,}"), "下划线空白待填"),
     (re.compile(r"【\s*】"), "空【】占位"),
     (re.compile(r"（\s*待填\s*）|\[\s*待填\s*\]"), "待填标记"),
-    (re.compile(r"待定|待补|另行协商|另行确定"), "待定字样"),
+    (re.compile(r"待定|待补|另行确定|另行约定"), "待定字样"),
     (re.compile(r"(XX|××|xx)公司|某某公司", re.IGNORECASE), "未实名主体"),
 ]
 _EXHIBIT_LISTED = re.compile(r"附件[一二三四五六七八九十1-9０-９\s]*[：:]")
@@ -534,6 +544,11 @@ def tri_party_consistency(
 
     for requirement in payload.get("substantive_requirements") or []:
         text = requirement.get("text") if isinstance(requirement, dict) else str(requirement)
+        raw_text = str(text)
+        if CONTRACT_IRRELEVANT_REQUIREMENT.search(
+            raw_text
+        ) or not CONTRACT_RELEVANT_REQUIREMENT.search(raw_text):
+            continue
         anchor = _anchor_text(str(text))
         if not anchor:
             continue
@@ -555,6 +570,9 @@ def tri_party_consistency(
         when = event.get("time") if isinstance(event, dict) else None
         label = event.get("label") if isinstance(event, dict) else str(event)
         if not when:
+            continue
+        # 招标时间线多为投标/开标节点，与合同工期无关；只核对履约类节点。
+        if not CONTRACT_RELEVANT_TIMELINE.search(str(label)):
             continue
         date_part = str(when)[:10]
         schedule_text = _clause_texts(clauses, "schedule")
@@ -1249,13 +1267,29 @@ async def deep_review_with_llm(
 
 
 def _finding_diff_key(finding: ContractFinding) -> str:
-    """修订对照的归并键：规则维度用 rule_id，消息取归一化前 60 字符。
+    """修订对照的归并键：优先用跨轮次稳定的证据锚点。
 
-    LLM 结论消息逐轮会漂移，diff 主要对规则/启发式结论有意义；LLM 结论按
-    同键归并，未对上时自然落入 added/resolved，由人工在确认流里裁决。
+    只按消息文本归并时，补一句处置建议就会被当成「新增 + 已解决」；
+    而用 clause_id 也不稳定——每轮审查会重建条款行、ID 会变。
+    因此按 rule_id + kind + 证据锚点（承诺金额/预算/原文片段/条款序号）归并，
+    没有锚点的结论才退回消息文本。
     """
+    span = finding.evidence_span or {}
+    anchor = (
+        span.get("anchor")
+        or span.get("payload_budget")
+        or span.get("commitment")
+        or span.get("excerpt")
+        or ""
+    )
+    if not anchor and span.get("clause_seq") is not None:
+        anchor = f"clause:{span['clause_seq']}"
+    anchor_norm = re.sub(r"\s+", "", str(anchor))[:120]
+    rule = finding.rule_id or ""
+    if rule and finding.source != "llm" and anchor_norm:
+        return f"{rule}|{finding.kind}|{anchor_norm}"
     norm = re.sub(r"\s+", "", finding.message)[:60]
-    return f"{finding.rule_id or ''}|{norm}"
+    return f"{rule}|{finding.kind}|{norm}"
 
 
 def diff_re_review(

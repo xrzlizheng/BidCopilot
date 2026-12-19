@@ -266,6 +266,15 @@ def test_placeholder_rule_flags_all_classes() -> None:
     assert len(hits) == 6
 
 
+def test_placeholder_rule_ignores_boilerplate_negotiation_clause() -> None:
+    """「未尽事宜双方另行协商」是标准兜底条款，不应算未定占位。"""
+    hits = _rule_placeholder_blank_fields(
+        [_clause("未尽事宜由双方另行协商并签订书面补充协议。")],
+        "未尽事宜由双方另行协商并签订书面补充协议。",
+    )
+    assert hits == []
+
+
 def test_placeholder_rule_attaches_only_when_no_exhibit_listed() -> None:
     clause = _clause("验收标准详见附件。")
     without = _rule_placeholder_blank_fields([clause], "验收标准详见附件。")
@@ -308,16 +317,49 @@ def test_rules_findings_carry_confidence_and_detection() -> None:
 # —— 修订对照 diff ——
 
 
-def _finding(rule_id: str | None, message: str, source: str = "rule") -> ContractFinding:
+def _finding(
+    rule_id: str | None,
+    message: str,
+    source: str = "rule",
+    *,
+    clause_id: object | None = None,
+    evidence_span: dict | None = None,
+) -> ContractFinding:
     return ContractFinding(
         review_id=uuid4(),
         kind="risk",
         rule_id=rule_id,
         severity="medium",
         message=message,
-        evidence_span={},
+        evidence_span=evidence_span or {},
+        clause_id=clause_id,
         source=source,
     )
+
+
+def test_diff_re_review_keeps_rule_when_message_wording_changes() -> None:
+    """同一规则只补了处置建议（文案变化），修订对照应仍算「持续存在」。"""
+    clause = uuid4()
+    old = [
+        _finding(
+            "commitment_price_mismatch",
+            "合同总价 800000 元与投标承诺 4800000 元偏离 83.3%",
+            clause_id=clause,
+            evidence_span={"commitment": "4800000.00 元"},
+        )
+    ]
+    new = [
+        _finding(
+            "commitment_price_mismatch",
+            "合同总价 800000 元与投标承诺 4800000 元偏离 83.3%；建议以投标承诺价修订合同",
+            clause_id=clause,
+            evidence_span={"commitment": "4800000.00 元"},
+        )
+    ]
+    diff = diff_re_review(old, new)
+    assert diff["added"] == []
+    assert diff["resolved"] == []
+    assert len(diff["carried"]) == 1
 
 
 def test_diff_re_review_added_resolved_carried() -> None:

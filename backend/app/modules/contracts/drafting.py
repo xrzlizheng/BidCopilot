@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import date
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -15,6 +16,16 @@ from app.modules.contracts.lifecycle import money_str
 
 DRAFT_DISCLAIMER = "机器生成草稿，需法务复核"
 TEMPLATE_VERSION = "clm-v1"
+
+
+def _money_display(value: Decimal | None) -> str | None:
+    """合同正文用金额：人民币大写 + 千分位小写，如「壹佰贰拾万元整（¥1,200,000.00）」。"""
+    if value is None:
+        return None
+    from app.modules.pricing.quote import rmb_upper
+
+    amount = Decimal(str(money_str(value)))
+    return f"{rmb_upper(amount)}（¥{amount:,.2f}）"
 
 # 条款库：source_json 必然写入 template_id，生成器不会产出无来源条款。
 CLAUSE_TEMPLATES: tuple[dict[str, str], ...] = (
@@ -86,7 +97,7 @@ def _commitment_clause(item: Any, project_id: str | None) -> dict[str, Any]:
     if kind == "price":
         amount = _field(item, "value_amount")
         if amount is not None:
-            text = f"依据投标承诺，合同总价为人民币 {money_str(amount)} 元。"
+            text = f"依据投标承诺，合同总价为人民币{_money_display(amount)}。"
     elif kind in {"schedule", "warranty"}:
         days = _field(item, "value_days")
         if days is not None:
@@ -179,18 +190,23 @@ def build_contract_draft(
     # 2) 合同价款：有投标承诺时不重复；无承诺时使用条款模板来源
     if not price_commitment_seen:
         amount = record_payload.get("amount")
-        amount_text = money_str(amount) if amount is not None else "待双方确认"
+        amount_text = _money_display(amount) if amount is not None else None
+        price_text = (
+            f"合同总价为人民币{amount_text}，币种 {record_payload.get('currency') or 'CNY'}。"
+            if amount_text
+            else f"合同总价待双方确认，币种 {record_payload.get('currency') or 'CNY'}。"
+        )
         add(
             {
                 "title": "合同价款",
-                "text": f"合同总价为人民币 {amount_text} 元，币种 {record_payload.get('currency') or 'CNY'}。",
+                "text": price_text,
                 "category": "price",
                 "source_json": {
                     "type": "clause_template",
                     "template_id": "price_terms",
                     "template_version": TEMPLATE_VERSION,
                     "project_id": project_id,
-                    "record_amount": amount_text,
+                    "record_amount": money_str(amount) if amount is not None else None,
                 },
             }
         )

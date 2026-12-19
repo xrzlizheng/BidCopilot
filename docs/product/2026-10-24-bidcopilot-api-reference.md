@@ -152,7 +152,7 @@
 | GET | `/opportunities` | opportunity:read | 商机列表（q/region/industry/预算区间/发布时间/info_type/favorite/created_after 过滤；order_by=publish_at/budget/match） |
 | POST | `/opportunities/sync` | opportunity:sync | 手动同步（advisory lock 互斥，同查询 409）；返回 SyncRunResponse |
 | GET | `/opportunities/sync/{run_id}` | opportunity:read | 同步运行记录 |
-| GET | `/opportunities/{opportunity_id}` | opportunity:read | 商机详情（正文 ids+contentFlag 懒加载，计费） |
+| GET | `/opportunities/{opportunity_id}` | opportunity:read | 商机详情（外部正文懒加载可能计费，演示源不调用付费详情）；有 project:read 时 `linked_project_id` 返回同租户首个关联项目，否则或未立项时为 null |
 | POST | `/opportunities/{opportunity_id}/favorite` | opportunity:read | 收藏 |
 | DELETE | `/opportunities/{opportunity_id}/favorite` | opportunity:read | 取消收藏 |
 | GET | `/opportunities/{opportunity_id}/buyer-intel` | opportunity:read | 采购人情报缓存（不重复计费） |
@@ -190,7 +190,7 @@
 | GET | `/projects/{project_id}/materials` | project:read + knowledge:use | 项目材料四态 |
 | GET | `/projects/{project_id}/sections/{section_id}/knowledge-context` | project:read + knowledge:use | 章节知识召回预览 |
 | PUT | `/projects/{project_id}/template` | project:write + template:use | 绑定结构/格式模板 |
-| GET | `/projects/{project_id}/workspace` | project:read + knowledge:use | 工作台四阶段状态 |
+| GET | `/projects/{project_id}/workspace` | project:read + knowledge:use | 工作台阶段状态；`readiness` 为已有交标清单只读统计，未初始化则 null，不代选模板。`deliver` 完成还需自查无待处理项；非交易平台受理凭证 |
 | GET | `/projects/{project_id}/submission-receipts` | project:read | 交标回执列表（含自查快照摘要） |
 | POST | `/projects/{project_id}/submission-receipts` | project:write | 记录递交时间/平台/回执号并冻结交标自查快照 |
 | GET | `/projects/{project_id}/delivery-summary` | project:read | 客户交付摘要（客户品牌/自查/最新回执；用于打印或另存 PDF） |
@@ -200,19 +200,19 @@
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | GET | `/projects` | project:read | 项目列表 |
-| POST | `/projects` | project:write | 建项目（opportunity_id/company_id/name/code/bid_deadline） |
+| POST | `/projects` | project:write | 建项目（opportunity_id/company_id/name/code/bid_deadline）；关联商机且未传名称时优先用结构化项目名。重复转入返回 409 `opportunity_already_converted`，请先查询原项目；仅分包或重投经用户明确确认后传 `separate_project: true`，仍校验套餐。无商机手工建项不受影响 |
 | GET | `/projects/{project_id}` | project:read | 项目详情 |
 | PATCH | `/projects/{project_id}` | project:write | 改项目 |
 | POST | `/projects/{project_id}/documents` | project:write | **上传招标文件**（≤20MB；>10MB 异步 ParseJob；图片/扫描 PDF/不识别的类型走 OCR） |
 | GET | `/projects/{project_id}/documents` | project:read | 文档列表（parse_status/parse_error/ocr_used） |
-| GET | `/projects/{project_id}/constraints` | project:read | 最新约束集（version/payload/parse_meta） |
+| GET | `/projects/{project_id}/constraints` | project:read | 最新约束集（version/payload/parse_meta）；rules-v1.4 的相对日期仅作复核提示（`needs_confirmation`，可有 `estimated_date`），不得作为 `bid_deadline` 使用 |
 | GET | `/projects/{project_id}/document-diff` | project:read | 近两版差异（budget/requirements/scoring） |
 | GET | `/projects/parse-jobs/{job_id}` | project:read | 异步解析任务状态（queued/running/succeeded/failed + progress） |
 | GET | `/projects/{project_id}/scoring-items` | project:read | 评分项列表 |
 | POST | `/projects/{project_id}/matrix` | project:write | 生成/刷新评分矩阵（幂等 upsert） |
-| GET | `/projects/{project_id}/matrix` | project:read | 矩阵行（covered/partial/missing） |
+| GET | `/projects/{project_id}/matrix` | project:read | 仅最新约束版本的矩阵；新版本未建矩阵时返回空。`covered` 且无需资产、无匹配资产时表示需正文响应，不能当作已有证据 |
 | POST | `/projects/{project_id}/qualification-check` | project:write | 资格预审（PASS/FAIL/UNKNOWN） |
-| POST | `/projects/{project_id}/decision` | project:write | 生成 Bid-No-Bid（Go/Conditional Go/No-Go） |
+| POST | `/projects/{project_id}/decision` | project:write | 生成 Bid-No-Bid（Go/Conditional Go/No-Go）；未识别资格或缺评分项时不自动给 Go，明确否决优先 |
 | GET | `/projects/{project_id}/decision` | project:read | 决策结果 |
 | POST | `/projects/{project_id}/responses/build` | project:write | 构建逐条响应矩阵（对账删除） |
 | GET | `/projects/{project_id}/responses` | project:read | 响应列表（items/summary/total/unresolved） |

@@ -67,7 +67,7 @@ def test_docx_constraint_extraction() -> None:
     assert constraints["dark_bid"]["required"] is True
     assert constraints["submission_checklist"]
     assert constraints["format_rules"]
-    assert constraints["parse_meta"]["parser_version"] == "rules-v1.3"
+    assert constraints["parse_meta"]["parser_version"] == "rules-v1.5"
 
 
 def test_bid_validity_deposit_front_appendix_and_star_clauses() -> None:
@@ -133,6 +133,21 @@ def test_bid_deadline_ignores_non_deadline_events() -> None:
     deadline = parsed_bid_deadline(events)
     assert deadline == datetime(2027, 1, 9, 9, 0, tzinfo=CST)
     assert parsed_bid_deadline([e for e in events if e["event"] != "投标截止"]) is None
+
+
+def test_publication_and_opening_cannot_supply_bid_clock_in_same_paragraph() -> None:
+    events = _timeline("公告发布时间：2026年12月10日 08:00；投标截止时间：2027年1月8日 10:30。")
+    assert parsed_bid_deadline(events) == datetime(2027, 1, 8, 10, 30, tzinfo=CST)
+    assert parsed_bid_deadline(_timeline("投标截止时间：2027年1月8日，开标时间：11:00。")) is None
+    assert parsed_bid_deadline(_timeline("递交投标文件截止时间：2027年1月8日 09:00。")) == datetime(2027, 1, 8, 9, tzinfo=CST)
+
+
+def test_contract_offset_does_not_use_announcement_day() -> None:
+    from datetime import date
+
+    timeline, notes = resolve_relative_timeline(_timeline("中标人须在合同签订后90日内完成部署。"), date(2026, 12, 1))
+    assert timeline and all(not e.get("deadline_at") for e in timeline)
+    assert notes and "公告发布日" not in notes[0]
 
 
 def test_clarification_items_extracted_from_change_document() -> None:
@@ -283,8 +298,11 @@ def test_relative_deadline_resolved_from_publish_date() -> None:
         ).blocks
     )
     resolved, notes = resolve_relative_timeline(timeline, date(2025, 9, 1))
-    entry = next(item for item in resolved if item.get("deadline_at"))
-    assert entry["deadline_at"].startswith("2025-09-08")
+    entry = next(item for item in resolved if item.get("relative_days"))
+    assert entry["estimated_date"] == "2025-09-08"
+    assert "deadline_at" not in entry
+    assert parsed_bid_deadline([entry]) is None
+    assert parsed_bid_deadline([{**entry, "deadline_at": "2025-09-08T17:00:00+08:00"}]) is None
     assert notes and "请核对" in notes[0]
 
 

@@ -120,8 +120,19 @@ async function downloadRequest(
     throw new ApiError(response.status, payload.code ?? "unknown", payload.message ?? response.statusText);
   }
   const disposition = response.headers.get("Content-Disposition") ?? "";
-  const matched = disposition.match(/filename="([^"]+)"/);
-  return { blob: await response.blob(), filename: matched?.[1] ?? "export.docx" };
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  const asciiMatch = disposition.match(/filename="([^"]+)"/);
+  let filename = "export.docx";
+  if (utf8Match?.[1]) {
+    try {
+      filename = decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      filename = asciiMatch?.[1] ?? "export.docx";
+    }
+  } else if (asciiMatch?.[1]) {
+    filename = asciiMatch[1];
+  }
+  return { blob: await response.blob(), filename };
 }
 
 export async function apiDownload(
@@ -132,8 +143,12 @@ export async function apiDownload(
 }
 
 export async function logout(): Promise<void> {
+  const token = useAuthStore.getState().accessToken;
+  const headers = new Headers();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
   const response = await fetch("/api/v1/auth/logout", {
     method: "POST",
+    headers,
     credentials: "include",
   });
   if (!response.ok) {

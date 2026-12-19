@@ -169,4 +169,16 @@ describe("PricingCostSettings", () => {
     expect(screen.queryByRole("button", { name: "保存成本参数" })).toBeNull();
     expect(screen.queryByRole("button", { name: "添加人力单价行" })).toBeNull();
   });
+
+  it("来源徽标显示中文，不暴露 tenant-setting / tool-default", async () => {
+    vi.mocked(apiFetch).mockResolvedValue(SETTINGS);
+
+    renderCard();
+    await expand();
+
+    expect(await screen.findByText(/成本参数：企业自定义/)).toBeInTheDocument();
+    expect(screen.getByText(/目标利润档位：工具默认/)).toBeInTheDocument();
+    expect(screen.queryByText(/tenant-setting/)).toBeNull();
+    expect(screen.queryByText(/tool-default/)).toBeNull();
+  });
 });

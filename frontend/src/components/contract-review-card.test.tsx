@@ -134,6 +134,43 @@ describe("ContractReviewCard", () => {
     expect(screen.getByText("低 1")).toBeInTheDocument();
   });
 
+  it("发现项来源显示中文，不暴露 llm / rule 原始值", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      const detail = {
+        ...DETAIL,
+        findings: [
+          ...DETAIL.findings,
+          {
+            id: "f3",
+            clause_id: "c1",
+            kind: "risk",
+            rule_id: null,
+            severity: "low",
+            message: "历史审查遗留项",
+            legal_basis: null,
+            evidence_span: {},
+            source: "llm",
+            status: "pending",
+            confirmed_by: null,
+            confirmed_at: null,
+          },
+        ],
+      };
+      if (path === "/projects/p1/contract-reviews") return LIST;
+      if (path.endsWith("/review-templates")) return [];
+      return detail;
+    });
+    renderCard();
+
+    await screen.findByText("付款节点缺失验收标准");
+    // 规则编号保留；llm 原始值不再暴露
+    expect(screen.getByText("CONTRACT-MISS-002")).toBeInTheDocument();
+    expect(screen.queryByText("llm")).toBeNull();
+    expect(screen.queryByText("rule")).toBeNull();
+    // f1 的 detection_method 徽标显示 AI；f3 无 detection_method，用来源中文字兜底
+    expect(screen.getAllByText("AI").length).toBeGreaterThanOrEqual(2);
+  });
+
   it("确认 finding 走 PATCH 且只发状态字段", async () => {
     renderCard();
     fireEvent.click(await screen.findByRole("button", { name: "确认" }));

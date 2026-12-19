@@ -65,6 +65,17 @@ def require_all_permissions(
     return dependency
 
 
+def require_any_permission(
+    *permissions: str,
+) -> Callable[..., Coroutine[Any, Any, CurrentUser]]:
+    async def dependency(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+        if any(AuthzService.can_capability(user, permission).allow for permission in permissions):
+            return user
+        raise ForbiddenError(f"缺少权限：{' / '.join(permissions)}")
+
+    return dependency
+
+
 def require_permission_or_org(
     permission: str,
 ) -> Callable[..., Coroutine[Any, Any, CurrentUser]]:
@@ -74,6 +85,6 @@ def require_permission_or_org(
         for org_unit_id, _ in user.org_capabilities:
             if AuthzService.can_capability_in_org(user, org_unit_id, permission).allow:
                 return user
-        raise ForbiddenError(f"missing permission: {permission}")
+        raise ForbiddenError(f"缺少权限：{permission}")
 
     return dependency

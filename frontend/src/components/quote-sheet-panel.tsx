@@ -5,6 +5,7 @@ import { useState } from "react";
 
 import { Badge, Button, Card, ErrorState, Input, Select } from "@/components/ui";
 import { ApiError, apiDownload, apiFetch } from "@/lib/api";
+import { hasPermission, useAuthStore } from "@/lib/auth-store";
 import type { PricingStrategy } from "./pricing-strategy-panel";
 
 export type QuoteItem = {
@@ -24,7 +25,7 @@ export type PriceQuote = {
   project_name: string;
   buyer_name: string | null;
   supplier_name: string | null;
-  total_amount: string;
+  total_amount: string | null;
   currency: string;
   amount_in_words: string;
   items: QuoteItem[];
@@ -33,6 +34,7 @@ export type PriceQuote = {
   valid_until: string | null;
   notes: string | null;
   created_at: string | null;
+  redacted?: boolean;
 };
 
 const TIER_OPTIONS = [
@@ -72,6 +74,12 @@ function dateText(value: string | null | undefined): string {
 
 export function QuoteSheetPanel({ projectId }: { projectId: string }) {
   const queryClient = useQueryClient();
+  const user = useAuthStore((state) => state.user);
+  const canApprovePricing =
+    !user ||
+    (hasPermission(user.permissions, "project:write") &&
+      hasPermission(user.permissions, "project:approve"));
+  const canExport = !user || hasPermission(user.permissions, "project:export");
   const [tier, setTier] = useState<string>("balanced");
   const [override, setOverride] = useState("");
   const [validityDays, setValidityDays] = useState("90");
@@ -87,14 +95,15 @@ export function QuoteSheetPanel({ projectId }: { projectId: string }) {
   });
 
   // 与报价策略面板共用同一 queryKey：策略生成后这里能直接拿到最新档位建议价。
-  // 404（尚未生成策略）视为 null，不重复渲染策略面板已有的错误态。
+  // 手工总价也要关联策略快照；不把请求失败当作策略缺失。
   const strategy = useQuery({
     queryKey: ["project-pricing-strategy", projectId],
     queryFn: () => apiFetch<PricingStrategy>(`/projects/${projectId}/pricing/strategy/latest`),
     retry: false,
   });
 
-  const tierPrice = strategy.data?.tiers?.find((entry) => entry.tier === tier)?.price ?? null;
+  const selectedTier = strategy.data?.tiers?.find((entry) => entry.tier === tier);
+  const tierPrice = selectedTier?.status === "ok" ? selectedTier.price : null;
   const expectedText = override.trim() !== "" ? override.trim() : tierPrice;
   const expectedTotal =
     expectedText !== null && expectedText !== "" && Number.isFinite(Number(expectedText))
@@ -173,6 +182,20 @@ export function QuoteSheetPanel({ projectId }: { projectId: string }) {
       setNotice({ tone: "error", text: error instanceof Error ? error.message : "导出失败" }),
   });
 
+  const exportPdf = useMutation({
+    mutationFn: () => apiDownload(`/projects/${projectId}/pricing/quote/export/pdf`, {}),
+    onSuccess: ({ blob, filename }) => {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename || `quote_${projectId}.pdf`;
+      link.click();
+      URL.revokeObjectURL(url);
+    },
+    onError: (error) =>
+      setNotice({ tone: "error", text: error instanceof Error ? error.message : "导出失败" }),
+  });
+
   const quote = latest.data;
 
   return (
@@ -184,18 +207,28 @@ export function QuoteSheetPanel({ projectId }: { projectId: string }) {
             {quote ? <Badge tone="slate">{quote.quote_number}</Badge> : null}
           </div>
           <p className="mt-1 text-xs text-slate-500">
-            总价取自最新报价策略的档位建议价，或显式填写；每次生成保留不可变快照，导出为正式报价单 DOCX。
+            先生成报价策略，再选择档位或填写自定义总价。每次生成保留独立快照，可导出 DOCX / PDF。
           </p>
         </div>
-        {quote ? (
-          <Button
-            variant="secondary"
-            onClick={() => exportDocx.mutate()}
-            disabled={exportDocx.isPending}
-            aria-label="导出报价单"
-          >
-            {exportDocx.isPending ? "导出中…" : "导出 DOCX"}
-          </Button>
+        {quote && canExport ? (
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="secondary"
+              onClick={() => exportDocx.mutate()}
+              disabled={exportDocx.isPending || exportPdf.isPending}
+              aria-label="导出报价单"
+            >
+              {exportDocx.isPending ? "导出中…" : "导出 DOCX"}
+            </Button>
+            <Button
+              variant="secondary"
+              onClick={() => exportPdf.mutate()}
+              disabled={exportDocx.isPending || exportPdf.isPending}
+              aria-label="导出报价单 PDF"
+            >
+              {exportPdf.isPending ? "导出中…" : "导出 PDF"}
+            </Button>
+          </div>
         ) : null}
       </div>
 
@@ -205,6 +238,19 @@ export function QuoteSheetPanel({ projectId }: { projectId: string }) {
         </p>
       ) : null}
 
+      {canApprovePricing && strategy.isError && (
+        strategy.error instanceof ApiError && strategy.error.status === 404 ? (
+          <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            自定义总价也需要关联一次报价测算。填写的金额会保留。{" "}
+            <a className="font-medium underline" href="#pricing-strategy">去生成报价策略</a>
+          </p>
+        ) : <ErrorState error={strategy.error} onRetry={() => strategy.refetch()} />
+      )}
+      {canApprovePricing && strategy.data && !override.trim() && tierPrice == null && (
+        <p className="mt-3 text-sm text-amber-800">
+          当前档位不可用：{selectedTier?.risks?.join("；") || selectedTier?.reason || "未提供建议价"}。请选择其他档位或填写自定义总价。
+        </p>
+      )}
       <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
         <label className="text-xs text-slate-500">
           定价档位
@@ -241,13 +287,19 @@ export function QuoteSheetPanel({ projectId }: { projectId: string }) {
         <div className="flex items-end">
           <Button
             onClick={() => generate.mutate()}
-            disabled={generate.isPending || itemsBlocked}
+            disabled={!canApprovePricing || !strategy.isSuccess || strategy.isFetching || expectedTotal === null || expectedTotal <= 0 || generate.isPending || itemsBlocked}
+            title={!canApprovePricing ? "生成或修改报价单需项目审批权限" : undefined}
             aria-label="生成报价单"
           >
             {generate.isPending ? "生成中…" : "生成报价单"}
           </Button>
         </div>
       </div>
+      {!canApprovePricing ? (
+        <p className="mt-3 rounded-lg bg-slate-100 px-3 py-2 text-xs text-slate-600">
+          当前角色无项目审批权限，正式报价单金额与明细已脱敏保护。
+        </p>
+      ) : null}
 
       <div className="mt-4 rounded-lg border border-slate-200 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -347,7 +399,7 @@ export function QuoteSheetPanel({ projectId }: { projectId: string }) {
       ) : null}
       {latest.isError && latest.error instanceof ApiError && latest.error.status === 404 ? (
         <p className="mt-3 text-sm text-slate-500">
-          尚未生成报价单；请先生成报价策略，再选择档位或填写自定义总价生成。
+          尚未生成报价单。
         </p>
       ) : null}
 
@@ -373,32 +425,36 @@ export function QuoteSheetPanel({ projectId }: { projectId: string }) {
             </div>
           </div>
 
-          <div className="mt-4 overflow-x-auto">
-            <table className="min-w-full text-sm">
-              <thead className="border-b border-slate-200 text-left text-xs uppercase tracking-wide text-slate-500">
-                <tr>
-                  <th className="py-2 pr-3">名称</th>
-                  <th className="py-2 pr-3">规格说明</th>
-                  <th className="py-2 pr-3">数量</th>
-                  <th className="py-2 pr-3">单位</th>
-                  <th className="py-2 pr-3">单价（元）</th>
-                  <th className="py-2">金额（元）</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {quote.items.map((item, index) => (
-                  <tr key={`${item.name}-${index}`}>
-                    <td className="py-2 pr-3 font-medium">{item.name}</td>
-                    <td className="py-2 pr-3 text-xs text-slate-600">{item.spec || "—"}</td>
-                    <td className="py-2 pr-3">{item.quantity}</td>
-                    <td className="py-2 pr-3">{item.unit}</td>
-                    <td className="py-2 pr-3">{money(item.unit_price)}</td>
-                    <td className="py-2">{money(item.amount)}</td>
+          {!quote.redacted ? (
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full min-w-[520px] text-sm">
+                <thead className="border-b border-slate-200 text-left text-xs uppercase tracking-wide text-slate-500">
+                  <tr>
+                    <th className="whitespace-nowrap py-2 pr-3">名称</th>
+                    <th className="whitespace-nowrap py-2 pr-3">规格说明</th>
+                    <th className="whitespace-nowrap py-2 pr-3">数量</th>
+                    <th className="whitespace-nowrap py-2 pr-3">单位</th>
+                    <th className="whitespace-nowrap py-2 pr-3">单价（元）</th>
+                    <th className="whitespace-nowrap py-2">金额（元）</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {quote.items.map((item, index) => (
+                    <tr key={`${item.name}-${index}`}>
+                      <td className="whitespace-nowrap py-2 pr-3 font-medium">{item.name}</td>
+                      <td className="whitespace-nowrap py-2 pr-3 text-xs text-slate-600">
+                        {item.spec || "—"}
+                      </td>
+                      <td className="whitespace-nowrap py-2 pr-3">{item.quantity}</td>
+                      <td className="whitespace-nowrap py-2 pr-3">{item.unit}</td>
+                      <td className="whitespace-nowrap py-2 pr-3">{money(item.unit_price)}</td>
+                      <td className="whitespace-nowrap py-2">{money(item.amount)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
 
           {quote.notes ? (
             <p className="mt-3 text-xs text-slate-600">备注：{quote.notes}</p>

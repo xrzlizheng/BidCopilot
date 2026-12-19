@@ -6,6 +6,7 @@ import { useEffect, useState } from "react";
 import { Badge, Button, Card, ErrorState, Input } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { pricingSourceLabel } from "@/lib/source-labels";
 
 type RuntimeSettings = {
   weights: {
@@ -104,11 +105,11 @@ export function DecisionSettingsCard() {
         <div>
           <h2 className="text-sm font-semibold">决策与提醒参数</h2>
           <p className="mt-1 text-xs text-slate-500">
-            权重/阈值默认 tool-default；成本率未校准前，经济性比率维度不计分。
+            权重/阈值使用工具默认；成本率未校准前，经济性比率维度不计分。
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Badge tone="slate">来源 {form.source.cost_model === "missing" ? "未校准" : form.source.cost_model}</Badge>
+          <Badge tone="slate">来源 {pricingSourceLabel(form.source.cost_model)}</Badge>
           {canWrite ? (
             <Button variant="secondary" onClick={() => save.mutate()} disabled={save.isPending}>
               {save.isPending ? "保存中…" : "保存参数"}

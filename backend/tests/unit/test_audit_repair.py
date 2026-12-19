@@ -83,7 +83,9 @@ def test_healthy_mixed_chain_is_idempotent() -> None:
     assert report == {
         "event_count": 5,
         "first_bad_seq": None,
+        "missing_seq_ranges": [],
         "missing_seqs": [],
+        "missing_seqs_truncated": False,
         "repaired_count": 0,
     }
 
@@ -93,7 +95,9 @@ def test_empty_chain_reports_no_break() -> None:
     assert updates == []
     assert report["event_count"] == 0
     assert report["first_bad_seq"] is None
+    assert report["missing_seq_ranges"] == []
     assert report["missing_seqs"] == []
+    assert report["missing_seqs_truncated"] is False
     assert report["repaired_count"] == 0
 
 
@@ -105,7 +109,9 @@ def test_pruned_middle_row_recomputes_from_break_and_preserves_scheme() -> None:
 
     updates, report = recompute_chain(survivors, KEY)
     assert report["first_bad_seq"] == events[2]["seq"]
+    assert report["missing_seq_ranges"] == [[deleted["seq"], deleted["seq"]]]
     assert report["missing_seqs"] == [deleted["seq"]]
+    assert report["missing_seqs_truncated"] is False
     assert report["event_count"] == 4
     assert report["repaired_count"] == 3
     assert [update["seq"] for update in updates] == [event["seq"] for event in events[2:]]
@@ -184,7 +190,9 @@ def test_seq_gaps_reported_without_breaking_healthy_chain() -> None:
     updates, report = recompute_chain(events, KEY)
     assert updates == []
     assert report["first_bad_seq"] is None
+    assert report["missing_seq_ranges"] == [[3, 4], [7, 8]]
     assert report["missing_seqs"] == [3, 4, 7, 8]
+    assert report["missing_seqs_truncated"] is False
     assert report["repaired_count"] == 0
 
 
@@ -194,7 +202,24 @@ def test_gap_and_break_combined() -> None:
         event["seq"] = seq
     survivors = [events[0], *events[2:]]  # 删除 seq=11
     updates, report = recompute_chain(survivors, KEY)
+    assert report["missing_seq_ranges"] == [[11, 14], [17, 19]]
     assert report["missing_seqs"] == [11, 12, 13, 14, 17, 18, 19]
+    assert report["missing_seqs_truncated"] is False
     assert report["first_bad_seq"] == 15
     assert report["repaired_count"] == 3
     assert _verify_independent(_apply(survivors, updates), KEY)
+
+
+def test_large_seq_gap_is_compacted_and_preview_is_capped() -> None:
+    events = _chain(["v2", "v2", "v2"])
+    events[0]["seq"] = 1
+    events[1]["seq"] = 122
+    events[2]["seq"] = 123
+    updates, report = recompute_chain(events, KEY)
+    assert updates == []
+    assert report["first_bad_seq"] is None
+    assert report["missing_seq_ranges"] == [[2, 121]]
+    assert len(report["missing_seqs"]) == 100
+    assert report["missing_seqs"][0] == 2
+    assert report["missing_seqs"][-1] == 101
+    assert report["missing_seqs_truncated"] is True

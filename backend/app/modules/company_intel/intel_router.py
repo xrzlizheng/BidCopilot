@@ -239,7 +239,7 @@ async def company_batch_verify(
 ) -> dict[str, Any]:
     names = [name.strip() for name in body.ent_names if name.strip()]
     if not names:
-        raise ValidationAppError("ent_names must not be empty")
+        raise ValidationAppError("企业名称不能为空")
     tool = "batch_query_companies"
     return await _execute(
         user=user,
@@ -262,7 +262,7 @@ async def company_compare(
 ) -> dict[str, Any]:
     names = [name.strip() for name in body.ent_names if name.strip()]
     if len(names) < 2:
-        raise ValidationAppError("ent_names requires 2-5 companies")
+        raise ValidationAppError("企业对比需要 2–5 家企业")
     tool = "compare_enterprises"
     return await _execute(
         user=user,

@@ -66,7 +66,7 @@ async def _require_asset_write(
     user: CurrentUser = Depends(get_current_user),
 ) -> CurrentUser:
     if not _has_any_asset_write_scope(user):
-        raise ForbiddenError("missing permission: asset:write")
+        raise ForbiddenError("缺少权限：asset:write")
     return user
 
 
@@ -78,7 +78,7 @@ async def _require_asset_read_or_write(
     for org_unit_id, _ in user.org_capabilities:
         if AuthzService.can_capability_in_org(user, org_unit_id, "asset:read").allow:
             return user
-    raise ForbiddenError("missing permission: asset:write")
+    raise ForbiddenError("缺少权限：asset:read")
 
 
 async def _audit(

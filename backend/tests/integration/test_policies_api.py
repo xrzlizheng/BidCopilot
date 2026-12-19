@@ -85,6 +85,22 @@ async def test_compliance_policy_api_and_tenant_isolation() -> None:
             )
             assert overridden.status_code == 200, overridden.text
             assert overridden.json()["effective_severity"] == "low"
+            assert overridden.json()["overridden"] is True
+
+            # 复位（enabled=True + severity_override=None）后应回到「未定制」，
+            # 而不是因为库里留了一条记录就永远显示已定制。
+            reset = await client.patch(
+                "/api/v1/policies/QUAL-UNKNOWN-001",
+                json={"enabled": True, "severity_override": None},
+                headers=headers,
+            )
+            assert reset.status_code == 200, reset.text
+            assert reset.json()["overridden"] is False
+
+            # 停用规则属于「已定制」：它与默认行为不同。
+            disabled = await client.get("/api/v1/policies", headers=headers)
+            by_id = {item["rule_id"]: item for item in disabled.json()}
+            assert by_id["CONTENT-EMPTY-001"]["overridden"] is True
 
             missing = await client.patch(
                 "/api/v1/policies/NOT-A-RULE",

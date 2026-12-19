@@ -328,7 +328,9 @@ def test_draft_without_commitments_still_uses_template_price_source() -> None:
     clauses = build_contract_draft(record=_record())
     price = next(clause for clause in clauses if clause["category"] == "price")
     assert price["source_json"]["template_id"] == "price_terms"
-    assert "1000000.00" in price["text"]
+    # 合同正文金额：人民币大写 + 千分位小写
+    assert "壹佰万元整" in price["text"]
+    assert "¥1,000,000.00" in price["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +420,34 @@ def test_ledger_xlsx_has_header_and_total_rows() -> None:
     assert "未收余额" in labels
     total_row = labels.index("合计") + 1
     assert Decimal(str(sheet.cell(row=total_row, column=3).value)) == Decimal("160.15")
+    workbook.close()
+
+
+def test_ledger_xlsx_labels_overpaid_balance_instead_of_negative() -> None:
+    payload = build_ledger_xlsx(
+        contract_no="HT-2026-002",
+        title="超收合同",
+        currency="CNY",
+        entries=[],
+        summary={
+            "contract_amount": Decimal("200.00"),
+            "invoice_total": Decimal("0.10"),
+            "payment_total": Decimal("0.20"),
+            "deposit_total": Decimal("0.00"),
+            "retention_total": Decimal("0.00"),
+            "outstanding": Decimal("-0.10"),
+        },
+        disclaimer="系统生成的履约台账，需财务复核",
+    )
+    workbook = load_workbook(BytesIO(payload))
+    for sheet_name in ("合同概要", "履约台账"):
+        sheet = workbook[sheet_name]
+        labels = [sheet.cell(row=row, column=1).value for row in range(1, sheet.max_row + 1)]
+        assert "已超收（收款 > 开票）" in labels
+        assert "未收余额" not in labels
+        row = labels.index("已超收（收款 > 开票）") + 1
+        value_column = 2 if sheet_name == "合同概要" else 3
+        assert Decimal(str(sheet.cell(row=row, column=value_column).value)) == Decimal("0.10")
     workbook.close()
 
 

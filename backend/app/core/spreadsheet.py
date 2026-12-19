@@ -28,3 +28,11 @@ def excel_safe(value: Any) -> Any:
 
 def excel_row(values: list[Any]) -> list[Any]:
     return [excel_safe(value) for value in values]
+
+
+def brand_workbook(workbook: Workbook, *, title: str, creator: str = "BidCopilot") -> None:
+    """写入文档属性，避免对外交付的 xlsx 残留 `openpyxl` 工具痕迹。"""
+    properties = workbook.properties
+    properties.title = title
+    properties.creator = creator
+    properties.lastModifiedBy = creator

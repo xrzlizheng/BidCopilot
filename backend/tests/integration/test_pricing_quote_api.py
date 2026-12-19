@@ -128,6 +128,17 @@ async def test_quote_generate_latest_export_and_audit() -> None:
             assert "软件开发" in xml
             assert "含税总价" in xml
 
+            exported_pdf = await client.post(
+                f"/api/v1/projects/{project_id}/pricing/quote/export/pdf", headers=headers
+            )
+            assert exported_pdf.status_code == 200, exported_pdf.text
+            assert exported_pdf.headers["content-type"].startswith("application/pdf")
+            assert (
+                f'filename="quote_{body["quote_number"]}.pdf"'
+                in exported_pdf.headers["content-disposition"]
+            )
+            assert exported_pdf.content.startswith(b"%PDF")
+
             latest = await client.get(
                 f"/api/v1/projects/{project_id}/pricing/quote/latest", headers=headers
             )

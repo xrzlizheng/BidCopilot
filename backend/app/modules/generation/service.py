@@ -35,7 +35,9 @@ from app.modules.generation.dark_bid import (
     scrub_metadata,
 )
 from app.modules.generation.factcheck import (
+    COMMITMENT_RULE_VERSION,
     extract_claims,
+    extract_commitments,
     extract_policy_citations,
     find_source,
     verify_policy_claim,
@@ -66,6 +68,7 @@ from app.modules.projects.export_branding import (
 )
 from app.modules.projects.models import BidCommitment, BidProject, ScoringItem
 from app.modules.projects.service import (
+    ensure_project_mutable,
     get_latest_constraint,
     get_matrix,
     get_project,
@@ -195,7 +198,8 @@ def _asset_corpus(assets: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any
                 corpus.append(
                     {
                         "source_type": kind,
-                        "source_ref": str(row.get("id")),
+                        # 展示用来源引用：资产 UUID 用户认不出，改用名称（资质/人员/业绩/信用台账都有 name）。
+                        "source_ref": str(row.get("name") or row.get("project_name") or row.get("id") or ""),
                         "quote": quote,
                     }
                 )
@@ -210,7 +214,7 @@ def _corpus(
     corpus = [
         {
             "source_type": "project",
-            "source_ref": str(project.id),
+            "source_ref": str(project.name or project.code or project.id),
             "quote": " ".join(
                 value for value in (project.name, project.code or "", project.buyer or "") if value
             ),
@@ -563,16 +567,26 @@ async def _factcheck(
     section: BidSection,
     corpus: list[dict[str, Any]],
 ) -> None:
-    await session.execute(
-        delete(EvidenceLink).where(
-            EvidenceLink.tenant_id == tenant_id,
-            EvidenceLink.section_id == section.id,
-        )
+    clear_evidence = delete(EvidenceLink).where(
+        EvidenceLink.tenant_id == tenant_id,
+        EvidenceLink.section_id == section.id,
     )
+    # 重核已审批正文时，只沿用同一规则版本下已人工确认过的无源承诺。
+    reviewed: set[str] = set()
+    if (
+        section.status == "approved"
+        and (section.ai_meta or {}).get("commitment_rule_version") == COMMITMENT_RULE_VERSION
+    ):
+        previous = await session.execute(
+            clear_evidence.returning(EvidenceLink.claim_type, EvidenceLink.status, EvidenceLink.claim)
+        )
+        reviewed = {text for kind, status, text in previous if kind == "commitment" and status == "unsourced"}
+    else:
+        await session.execute(clear_evidence)
     claims = extract_claims(section.content_text)
     sourced = 0
     for claim in claims:
-        source = find_source(claim["claim"], corpus)
+        source = find_source(claim["claim"], corpus, claim_type=claim["claim_type"])
         if source is not None:
             sourced += 1
             session.add(
@@ -589,6 +603,14 @@ async def _factcheck(
                 )
             )
         else:
+            if (
+                section.status == "approved"
+                and claim["claim_type"] == "commitment"
+                and claim["claim"] not in reviewed
+            ):
+                section.status = "draft"
+                section.approved_at = None
+                section.approved_by = None
             session.add(
                 EvidenceLink(
                     tenant_id=tenant_id,
@@ -642,6 +664,7 @@ async def _factcheck(
         "policy_citations_checked": len(extract_policy_citations(section.content_text)),
         "policy_unverified_count": policy_unverified,
         "policy_corpus_version": load_policy_sources()[0],
+        "commitment_rule_version": COMMITMENT_RULE_VERSION,
         "factchecked_at": datetime.now(UTC).isoformat(),
     }
 
@@ -654,6 +677,7 @@ async def build_outline(
     reset: bool = False,
 ) -> list[BidSection]:
     project = await get_project(session, tenant_id, project_id)
+    ensure_project_mutable(project, "生成或重建大纲")
     existing = list(
         (
             await session.execute(
@@ -671,7 +695,7 @@ async def build_outline(
         approved = [section for section in existing if section.status == "approved"]
         if approved:
             raise ValidationAppError(
-                "approved sections exist; create a new version before resetting outline"
+                "已有审批通过的章节，不能重建大纲；请新建项目版本或先撤销审批后重试。"
             )
         await session.execute(
             delete(BidSection).where(
@@ -758,7 +782,7 @@ async def build_outline(
             )
         )
         order += 1
-    if template is None:
+    if template is None and needs_commitment_section([section.title for section in sections]):
         sections.append(
             BidSection(
                 tenant_id=tenant_id,
@@ -775,6 +799,15 @@ async def build_outline(
     return sections
 
 
+def needs_commitment_section(titles: list[str]) -> bool:
+    """无模板时是否还需要补一个固定的「服务承诺」章节。
+
+    评分项里已经有「服务承诺」时再追加固定章节会产出两个语义重复的章节
+    （如「服务承诺响应」+「服务承诺」），大纲看起来像重复生成。
+    """
+    return not any("承诺" in (title or "") for title in titles)
+
+
 async def generate_sections(
     session: AsyncSession,
     *,
@@ -787,6 +820,7 @@ async def generate_sections(
     tenant_id = user.tenant_id
     user_id = user.id
     project = await get_project(session, tenant_id, project_id)
+    ensure_project_mutable(project, "生成标书章节")
     constraint = await get_latest_constraint(session, tenant_id, project_id)
     if constraint is None:
         raise ValidationAppError("缺少约束集，请先解析招标文件")
@@ -1064,6 +1098,8 @@ async def update_section(
     content_json: list[dict[str, Any]] | None = None,
 ) -> BidSection:
     section = await get_section(session, tenant_id, section_id)
+    project = await get_project(session, tenant_id, section.project_id)
+    ensure_project_mutable(project, "修改标书章节")
     if title is not None:
         section.title = title.strip() or section.title
     if content_json is not None:
@@ -1121,7 +1157,11 @@ async def factcheck_section(
     user: CurrentUser | None = None,
 ) -> tuple[BidSection, list[EvidenceLink]]:
     section = await get_section(session, tenant_id, section_id)
+    # 空章节没有主张可核，直接判「通过」会让空白章节一路走到审批/导出。
+    if not (section.content_text or "").strip():
+        raise ValidationAppError("章节还没有正文，请先填写或生成内容后再核查")
     project = await get_project(session, tenant_id, section.project_id)
+    ensure_project_mutable(project, "重新核查标书章节")
     constraint = await get_latest_constraint(session, tenant_id, section.project_id)
     payload = constraint.payload if constraint else {}
     assets = await load_assets_for_user(session, tenant_id, project.company_id, user=user)
@@ -1159,8 +1199,18 @@ async def approve_section(
     acknowledge_unsourced: bool,
 ) -> BidSection:
     section = await get_section(session, tenant_id, section_id)
+    project = await get_project(session, tenant_id, section.project_id)
+    ensure_project_mutable(project, "审批标书章节")
+    if not (section.content_text or "").strip():
+        raise ValidationAppError("章节还没有正文，不能审批空章节")
     if section.factcheck_status == "pending":
         raise ValidationAppError("请先运行事实核查，再审批章节")
+    if (
+        section.status != "approved"
+        and (section.ai_meta or {}).get("commitment_rule_version") != COMMITMENT_RULE_VERSION
+        and extract_commitments(section.content_text)
+    ):
+        raise ValidationAppError("旧核查未覆盖本章的服务承诺，请重新运行事实核查并核实额外义务。")
     if section.unsourced_count > 0 and not acknowledge_unsourced:
         raise ValidationAppError("章节存在无源主张，需勾选人工确认后才能审批")
     section.status = "approved"
@@ -1486,9 +1536,11 @@ async def export_docx(
     buffer = BytesIO()
     document.save(buffer)
     data = buffer.getvalue()
+    # 明标同样清空 docx 核心属性：python-docx 默认会写 author=python-docx /
+    # comments=generated by python-docx，既是工具痕迹也会被合规预检记为 HARD。
+    data = scrub_metadata(data)
     if dark_bid:
         # 元数据清洗 + 重开文件做最终审计；仍有残留则拦截导出（宁可不出标，不交带身份的文件）。
-        data = scrub_metadata(data)
         leaks = audit_docx(data, identity)
         if leaks:
             detail = "；".join(item["message"] for item in leaks[:3])

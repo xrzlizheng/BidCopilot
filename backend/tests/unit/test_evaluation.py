@@ -163,6 +163,42 @@ def test_normalize_result_forces_review_when_item_has_no_evidence() -> None:
     assert any("未检索到相关证据段落" in warning for warning in result["warnings"])
 
 
+def test_normalize_result_rewrites_citations_to_section_paragraph() -> None:
+    item_id = "bbbbbbbb-0000-0000-0000-000000000002"
+    items = [_item(item_id, "技术方案")]
+    raw = {"items": [_raw_item(item_id, 18)]}
+    evidence_by_item = {
+        item_id: [
+            {"section": "技术方案响应", "paragraph_index": 2, "text": "章节正文"},
+        ]
+    }
+
+    result = normalize_result(
+        raw, items, meta={"items": 1}, evidence_by_item=evidence_by_item
+    )
+
+    # 模型只写了「章节正文」，后端按送评证据反查成可定位的章节 + 段号（1 基）
+    assert result["items"][0]["evidence"] == ["技术方案响应·第3段：章节正文"]
+
+
+def test_normalize_result_keeps_unmatched_citation_unchanged() -> None:
+    item_id = "bbbbbbbb-0000-0000-0000-000000000003"
+    items = [_item(item_id, "技术方案")]
+    raw = {"items": [_raw_item(item_id, 18)]}
+    evidence_by_item = {
+        item_id: [
+            {"section": "技术方案响应", "paragraph_index": 0, "text": "完全不同的证据原文"},
+        ]
+    }
+
+    result = normalize_result(
+        raw, items, meta={"items": 1}, evidence_by_item=evidence_by_item
+    )
+
+    # 对不上证据时不伪造段号
+    assert result["items"][0]["evidence"] == ["章节正文"]
+
+
 def test_build_prompt_prefers_bound_section_even_without_keyword_overlap() -> None:
     """同义表述的根治：绑定章节整章送，不依赖任何词面重合。"""
     item_id = "cccccccc-0000-0000-0000-000000000001"

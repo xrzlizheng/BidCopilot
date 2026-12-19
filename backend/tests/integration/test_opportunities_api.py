@@ -148,6 +148,29 @@ async def test_opportunities_sync_detail_favorite_and_tenant_isolation() -> None
             assert detail_body["detail_error"] is None
             assert fake.detail_calls == 1
 
+            # 列表口径没有 projectNo 的公告，正文里有「项目编号：…」时应回填并留审计；
+            # 列表已给出编号的必须保持列表值、不写回填审计。
+            from app.modules.opportunities.detail_fields import extract_project_code
+
+            list_code = body["items"][0]["project_code"]
+            expected_code = extract_project_code(detail_body.get("content_text"))
+            async with SessionLocal() as session:
+                audit_rows = (
+                    await session.execute(
+                        select(AuditEvent.action).where(
+                            AuditEvent.tenant_id == tenant_id,
+                            AuditEvent.action == "opportunity.project_code_backfilled",
+                        )
+                    )
+                ).scalars().all()
+            if list_code:
+                assert detail_body["project_code"] == list_code
+                assert audit_rows == []
+            else:
+                assert audit_rows, "回填项目编号必须留审计"
+                if expected_code:
+                    assert detail_body["project_code"] == expected_code
+
             detail_again = await client.get(
                 f"/api/v1/opportunities/{opportunity_id}", headers=headers
             )

@@ -118,6 +118,23 @@ async def test_buyer_watchlist_explanations_and_coverage() -> None:
             assert body["items"][0]["matched"] >= 1
             assert body["items"][0]["zero_hit"] is False
 
+            # 无条件订阅 = 全量抓取：不应被报成「零命中」，否则用户会以为订阅坏了。
+            catch_all = await client.post(
+                "/api/v1/opportunity-subscriptions",
+                json={"name": "全量订阅", "query": {}},
+                headers=headers,
+            )
+            assert catch_all.status_code == 200, catch_all.text
+            coverage_all = await client.get("/api/v1/opportunities/coverage", headers=headers)
+            assert coverage_all.status_code == 200, coverage_all.text
+            all_body = coverage_all.json()
+            assert all_body["active_subscriptions"] == 2
+            catch_all_item = next(
+                item for item in all_body["items"] if item["subscription_id"] == catch_all.json()["id"]
+            )
+            assert catch_all_item["zero_hit"] is False
+            assert catch_all_item["matched"] == all_body["total_opportunities"]
+
             removed = await client.delete(
                 f"/api/v1/opportunities/buyer-watchlist/{watch_id}", headers=headers
             )

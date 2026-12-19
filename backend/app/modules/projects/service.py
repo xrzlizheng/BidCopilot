@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,16 +24,21 @@ from app.db.locks import advisory_lock
 from app.db.session import SessionLocal, get_session  # noqa: F401  (get_session re-exported for dependency wiring)
 from app.modules.assets.access import visibility_filter
 from app.modules.assets.field_policies import apply_field_policies
-from app.modules.assets.models import Credit, Performance, Personnel, Qualification
+from app.modules.assets.models import Company, Credit, Performance, Personnel, Qualification
 from app.modules.assets.repository import AssetRepository, CompanyRepository
 from app.modules.costs.service import record_gateway_call
 from app.modules.gateway.snapshots import build_snapshot_store
 from app.modules.identity.schemas import CurrentUser
 from app.modules.notifications import webhooks
 from app.modules.opportunities.repository import OpportunityRepository
-from app.modules.projects.matching import match_scoring_item, qualification_matches
+from app.modules.projects.matching import (
+    match_scoring_item,
+    matrix_risk_note,
+    qualification_matches,
+)
 from app.modules.projects.models import (
     BidProject,
+    BidResult,
     ComplianceResponse,
     ParseJob,
     ResponseMatrix,
@@ -41,7 +46,13 @@ from app.modules.projects.models import (
     TenderConstraint,
     TenderDocument,
 )
-from app.modules.projects.repository import ProjectRepository
+from app.modules.projects.repository import (
+    ConstraintRepository,
+    MatrixRepository,
+    ProjectRepository,
+    ScoringRepository,
+    opportunity_project_key,
+)
 from app.modules.projects.schemas import (
     ConstraintResponse,
     DecisionResponse,
@@ -108,26 +119,53 @@ async def create_project(
     user_id: UUID,
     body: ProjectCreate,
 ) -> BidProject:
-    opportunity = None
-    if body.opportunity_id is not None:
+    if body.opportunity_id is None:
+        return await _create_project(session, tenant_id, user_id, body, None)
+    async with advisory_lock(opportunity_project_key(tenant_id, body.opportunity_id)) as acquired:
         opportunity = await OpportunityRepository(session, tenant_id).get_or_404(body.opportunity_id)
+        if not acquired:
+            raise ConflictError("该商机正在立项，请稍后刷新查看项目")
+        if not body.separate_project:
+            existing = await ProjectRepository(session, tenant_id).first_for_opportunity(opportunity.id)
+            if existing is not None:
+                raise ConflictError("该商机已立项，请打开已有项目。分包或重投请确认另立项目。",
+                                    code="opportunity_already_converted")
+        return await _create_project(session, tenant_id, user_id, body, opportunity)
+
+
+async def _create_project(
+    session: AsyncSession, tenant_id: UUID, user_id: UUID, body: ProjectCreate, opportunity: Any | None
+) -> BidProject:
     company = None
     if body.company_id is not None:
         company = await CompanyRepository(session, tenant_id).get_or_404(body.company_id)
+    elif body.opportunity_id is not None:
+        # 租户只有一家投标企业时自动绑定：否则「从商机立项」出来的项目
+        # 永远没有投标企业，评分/资格预审只能给出「待确认」（用户会以为资产库缺东西）。
+        # 多企业租户不猜，保持为空由用户显式选择。
+        companies = list(
+            (
+                await session.execute(
+                    CompanyRepository(session, tenant_id).scoped(select(Company)).limit(2)
+                )
+            ).scalars()
+        )
+        if len(companies) == 1:
+            company = companies[0]
     name = resolve_project_name(body.name, opportunity)
     if not name:
         raise ValidationAppError("项目名称不能为空")
     from app.modules.quota.policy import project_creation_guard
 
-    async with project_creation_guard(tenant_id):
+    async with project_creation_guard(session, tenant_id):
         await enforce_project_limit(session, tenant_id)
         project = BidProject(
             tenant_id=tenant_id,
             opportunity_id=opportunity.id if opportunity else None,
             company_id=company.id if company else None,
-            name=name,
+            name=name[:400],
             code=body.code or (opportunity.project_code if opportunity else None),
-            buyer=opportunity.buyer if opportunity else None,
+            buyer=body.buyer or (opportunity.buyer if opportunity else None),
             status="active",
             owner_id=user_id,
             bid_deadline=body.bid_deadline or (opportunity.bid_deadline if opportunity else None),
@@ -140,8 +178,7 @@ async def create_project(
 
 
 # 项目状态机：只允许这些流转。
-# won/lost 是终态，不允许再改回 active——中标结果不能因为点错就抹掉，
-# 真要重开应该新建项目，这样历史才可信。
+# won/cancelled 不允许回退 active；lost 允许人工更正为 won 或重新激活为 active（废标重招）。
 PROJECT_TRANSITIONS: dict[str, set[str]] = {
     "active": {"won", "lost", "cancelled"},
     # 已中标允许更正为未中标（复盘录入错误的人工纠正），其余终态不可回写。
@@ -152,6 +189,34 @@ PROJECT_TRANSITIONS: dict[str, set[str]] = {
 PROJECT_STATUS_LABELS = {"active": "在投", "won": "已中标", "lost": "未中标", "cancelled": "已取消"}
 
 
+def ensure_project_mutable(project: BidProject, action: str = "修改投标内容") -> None:
+    """项目离开在投状态后冻结标前编制与报价档案，防止事后篡改历史投标记录。"""
+    if project.status != "active":
+        label = PROJECT_STATUS_LABELS.get(project.status, project.status)
+        raise ConflictError(
+            f"项目已处于「{label}」状态，投标档案已冻结，禁止{action}"
+        )
+
+
+def _infer_loss_reason(reason: str) -> str:
+    text = reason.strip()
+    if any(token in text for token in ("流标", "撤项")):
+        return "budget"
+    if any(token in text for token in ("资格", "资质", "证书", "业绩门槛")):
+        return "qualification"
+    if any(token in text for token in ("合规", "格式", "废标", "偏离")):
+        return "compliance"
+    if any(token in text for token in ("价", "成本", "报价")):
+        return "price"
+    if any(token in text for token in ("技术", "方案", "评分")):
+        return "technical"
+    if "预算" in text:
+        return "budget"
+    if any(token in text for token in ("关系", "客情")):
+        return "relationship"
+    return "other"
+
+
 async def change_project_status(
     session: AsyncSession,
     *,
@@ -159,8 +224,9 @@ async def change_project_status(
     project_id: UUID,
     new_status: str,
     reason: str | None = None,
+    user_id: UUID | None = None,
 ) -> BidProject:
-    """项目状态流转。非法流转一律拒绝，不做「尽力而为」。"""
+    """项目状态流转并同步 BidResult 复盘记录。非法流转一律拒绝。"""
     project = await get_project(session, tenant_id, project_id)
     current = project.status
     if new_status == current:
@@ -173,7 +239,48 @@ async def change_project_status(
     if new_status == "lost" and not (reason or "").strip():
         # 未中标必须写原因：复盘和「同类项目要不要再投」都靠这个
         raise ValidationAppError("标记未中标时必须填写原因")
+    if new_status == "cancelled" and not (reason or "").strip():
+        raise ValidationAppError("取消投标时必须填写原因")
     project.status = new_status
+    if new_status == "active":
+        # 未中标重新激活（如废标重招）：清除上次复盘结果记录（原记录已留存审计日志），
+        # 避免重新进入在投队列的项目在统计看板继续计为已决标未中标。
+        await session.execute(
+            delete(BidResult).where(
+                BidResult.tenant_id == tenant_id,
+                BidResult.project_id == project.id,
+            )
+        )
+    elif new_status in {"won", "lost", "cancelled"}:
+        result_row = (
+            await session.execute(
+                select(BidResult).where(
+                    BidResult.tenant_id == tenant_id,
+                    BidResult.project_id == project.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if result_row is None:
+            result_row = BidResult(tenant_id=tenant_id, project_id=project.id)
+            session.add(result_row)
+        result_row.outcome = new_status
+        result_row.recorded_at = datetime.now(UTC)
+        if user_id is not None:
+            result_row.recorded_by = user_id
+        clean_reason = (reason or "").strip()
+        if new_status == "won":
+            result_row.loss_reason = None
+        elif new_status == "lost":
+            result_row.win_amount = None
+            if clean_reason:
+                result_row.notes = clean_reason
+            if not result_row.loss_reason:
+                result_row.loss_reason = _infer_loss_reason(clean_reason)
+        else:
+            result_row.win_amount = None
+            result_row.loss_reason = None
+            if clean_reason:
+                result_row.notes = clean_reason
     await session.commit()
     await session.refresh(project)
     # 项目状态变更事件：落库成功后登记后台投递，失败不影响主流程。
@@ -187,6 +294,17 @@ async def change_project_status(
     return project
 
 
+def _set_bid_deadline(project: BidProject, deadline: datetime | None) -> None:
+    if deadline == project.bid_deadline:
+        return
+    project.bid_deadline = deadline
+    # 旧决策仍在决策历史中供审计，但不能展示为新时点的当前结论。
+    project.decision_status = None
+    project.decision_json = {}
+    project.decision_at = None
+    project.decision_by = None
+
+
 async def update_project(
     session: AsyncSession,
     *,
@@ -195,19 +313,34 @@ async def update_project(
     body: ProjectUpdate,
 ) -> BidProject:
     project = await get_project(session, tenant_id, project_id)
+    ensure_project_mutable(project, "编辑项目信息")
+    previous_bid = project.bid_deadline
+    previous_internal = project.internal_deadline
+    fields = body.model_fields_set
     if body.company_id is not None:
         company = await CompanyRepository(session, tenant_id).get_or_404(body.company_id)
         project.company_id = company.id
-    if body.name is not None:
+    if "name" in fields and body.name is not None:
         project.name = body.name.strip() or project.name
-    if body.code is not None:
-        project.code = body.code
-    if body.bid_deadline is not None:
-        project.bid_deadline = body.bid_deadline
-    if body.internal_deadline is not None:
+    if "code" in fields:
+        project.code = (body.code or "").strip() or None
+    if "buyer" in fields:
+        project.buyer = (body.buyer or "").strip() or None
+    if "bid_deadline" in fields:
+        _set_bid_deadline(project, body.bid_deadline)
+    if "internal_deadline" in fields:
         project.internal_deadline = body.internal_deadline
-    if body.package_code is not None:
-        project.package_code = body.package_code.strip() or None
+    if "package_code" in fields:
+        project.package_code = (body.package_code or "").strip() or None
+    if "bid_deadline" in fields or "internal_deadline" in fields:
+        from app.modules.projects.readiness import sync_readiness_due_dates
+
+        await sync_readiness_due_dates(
+            session,
+            project,
+            previous_bid_deadline=previous_bid,
+            previous_internal_deadline=previous_internal,
+        )
     await session.commit()
     await session.refresh(project)
     return project
@@ -235,11 +368,8 @@ async def get_latest_constraint(
 ) -> TenderConstraint | None:
     return (
         await session.execute(
-            select(TenderConstraint)
-            .where(
-                TenderConstraint.tenant_id == tenant_id,
-                TenderConstraint.project_id == project_id,
-            )
+            ConstraintRepository(session, tenant_id).scoped(select(TenderConstraint))
+            .where(TenderConstraint.project_id == project_id)
             .order_by(TenderConstraint.version.desc())
             .limit(1)
         )
@@ -286,7 +416,6 @@ AMENDMENT_INHERIT_LIST_KEYS = (
     "star_clauses",
     "clarifications",
     "timeline",
-    "bid_risks",
 )
 
 
@@ -296,6 +425,12 @@ def _is_blank(value: Any) -> bool:
     if isinstance(value, str | list | tuple | dict | set):
         return len(value) == 0
     return False
+
+
+def _has_risk_evidence(payload: dict[str, Any]) -> bool:
+    # 空画像也带 summary、flags 等字段，不能直接按 dict 真值决定是否覆盖上一版。
+    risks = payload.get("bid_risks") or {}
+    return bool(risks.get("items") or any((risks.get("flags") or {}).values()))
 
 
 def _merge_amendment(
@@ -313,6 +448,9 @@ def _merge_amendment(
 
     merged = dict(payload)
     inherited: list[str] = []
+    if not _has_risk_evidence(payload) and _has_risk_evidence(previous):
+        merged["bid_risks"] = previous["bid_risks"]
+        inherited.append("bid_risks")
     for key in AMENDMENT_INHERIT_LIST_KEYS:
         if _is_blank(payload.get(key)) and not _is_blank(previous.get(key)):
             merged[key] = previous.get(key)
@@ -374,6 +512,8 @@ def _merge_clarification(payload: dict[str, Any], previous: dict[str, Any] | Non
 
     merged = dict(payload)
     # 澄清文件不重新定义评分表与资格条件：这些以原招标文件为准，避免误解析顶掉正确结果
+    if not _has_risk_evidence(payload) and _has_risk_evidence(previous):
+        merged["bid_risks"] = previous["bid_risks"]
     for key in MERGE_KEYS:
         merged[key] = previous.get(key) or merged.get(key) or []
     existing_texts = {str(item.get("text")) for item in payload.get("clarifications") or []}
@@ -465,10 +605,28 @@ async def _execute_parse(
         payload["timeline"] = timeline
         if timeline_notes:
             payload["parse_meta"]["timeline_notes"] = timeline_notes
-        if project.bid_deadline is None:
-            inferred = parsed_bid_deadline(payload["timeline"])
-            if inferred is not None:
-                project.bid_deadline = inferred
+        inferred = parsed_bid_deadline(payload["timeline"])
+        if inferred is not None and document.document_kind != "final":
+            previous = project.bid_deadline
+            if previous != inferred:
+                # 招标文件（含澄清/补遗）里的截止时间是官方口径；项目上手填的值
+                # 与之不一致时以文件为准，并留痕供界面提示，避免预检报 TIME-DEADLINE
+                # 后用户在界面上无路可改。
+                _set_bid_deadline(project, inferred)
+                payload["project"]["bid_deadline"] = inferred.isoformat()
+                payload["parse_meta"]["bid_deadline_source"] = {
+                    "kind": document.document_kind,
+                    "previous": previous.isoformat() if previous else None,
+                    "current": inferred.isoformat(),
+                }
+                from app.modules.projects.readiness import sync_readiness_due_dates
+
+                await sync_readiness_due_dates(
+                    session,
+                    project,
+                    previous_bid_deadline=previous,
+                    previous_internal_deadline=project.internal_deadline,
+                )
         fallback_report = None
         settings = get_settings()
         if settings.TENDER_UIE_FALLBACK_ENABLED or settings.TENDER_LLM_FALLBACK_ENABLED:
@@ -600,6 +758,7 @@ async def upload_document(
     document_kind: str = "tender",
 ) -> tuple[TenderDocument, TenderConstraint | None, ParseJob | None]:
     project = await get_project(session, tenant_id, project_id)
+    ensure_project_mutable(project, "上传招标文件")
     if document_kind not in DOCUMENT_KINDS:
         raise ValidationAppError("无效的文档类型")
     if len(content) > MAX_DOCUMENT_BYTES:
@@ -730,6 +889,8 @@ async def _load_assets_base(
                 "id": str(item.id),
                 "name": item.name,
                 "level": item.level,
+                # cert_no 既用于核查明细里的证书编号溯源，也用于暗标导出的人员证书脱敏。
+                "cert_no": item.cert_no,
                 "valid_to": item.valid_to.isoformat() if item.valid_to else None,
             }
             for item in qualifications
@@ -740,6 +901,7 @@ async def _load_assets_base(
                 "name": item.name,
                 "cert_type": item.cert_type,
                 "level": item.level,
+                "cert_no": item.cert_no,
                 "valid_to": item.valid_to.isoformat() if item.valid_to else None,
             }
             for item in personnel
@@ -803,9 +965,8 @@ async def build_matrix(
         raise NotFoundError("约束集不存在")
     items = (
         await session.execute(
-            select(ScoringItem)
+            ScoringRepository(session, tenant_id).scoped(select(ScoringItem))
             .where(
-                ScoringItem.tenant_id == tenant_id,
                 ScoringItem.project_id == project_id,
                 ScoringItem.constraint_id == constraint.id,
             )
@@ -816,6 +977,13 @@ async def build_matrix(
     results: list[MatrixResponse] = []
     for index, item in enumerate(items, start=1):
         matched = match_scoring_item(item.item, item.criteria, assets)
+        # 未绑定投标企业时资产库必然为空；把「缺少证据」换成真实原因，
+        # 否则用户会以为资质/业绩台账里缺东西。
+        matched["risk_note"] = matrix_risk_note(
+            matched["risk_note"],
+            assets_bound=project.company_id is not None,
+            needs_assets=matched["coverage_status"] in {"missing", "partial"},
+        )
         values = {
             "tenant_id": tenant_id,
             "project_id": project_id,
@@ -857,12 +1025,17 @@ async def build_matrix(
 
 async def get_matrix(session: AsyncSession, tenant_id: UUID, project_id: UUID) -> list[dict[str, Any]]:
     await get_project(session, tenant_id, project_id)
+    constraint = await get_latest_constraint(session, tenant_id, project_id)
+    if constraint is None:
+        return []
+    stmt = MatrixRepository(session, tenant_id).scoped(select(ResponseMatrix, ScoringItem))
     rows = (
         await session.execute(
-            select(ResponseMatrix, ScoringItem)
+            ScoringRepository(session, tenant_id).scoped(stmt)
             .join(ScoringItem, ScoringItem.id == ResponseMatrix.scoring_item_id)
             .where(
-                ResponseMatrix.tenant_id == tenant_id,
+                ScoringItem.constraint_id == constraint.id,
+                ScoringItem.project_id == project_id,
                 ResponseMatrix.project_id == project_id,
             )
             .order_by(ResponseMatrix.created_at)
@@ -898,7 +1071,11 @@ async def qualification_check(
     requirements = (constraint.payload or {}).get("qualification_requirements", []) if constraint else []
     assets = await load_assets_for_evaluation(session, tenant_id, project.company_id, user=user)
     deadline = local_date(project.bid_deadline) if project.bid_deadline else business_today()
-    results = qualification_matches(requirements, assets, deadline)
+    # 未绑定投标企业时资产库必然为空；此时结论只能是"未比对"，
+    # 不能让用户误以为资质台账里没有对应资质。
+    results = qualification_matches(
+        requirements, assets, deadline, assets_bound=project.company_id is not None
+    )
     items = [QualificationItemResponse(**result) for result in results]
     summary = {
         "PASS": sum(1 for item in items if item.status == "PASS"),
@@ -986,23 +1163,11 @@ async def build_compliance_responses(
     session: AsyncSession, tenant_id: UUID, project_id: UUID
 ) -> list[ComplianceResponse]:
     """Rebuild the latest version's response list, carrying confirmations by requirement_key."""
-    await get_project(session, tenant_id, project_id)
+    project = await get_project(session, tenant_id, project_id)
+    ensure_project_mutable(project, "重建逐条响应表")
     constraint = await get_latest_constraint(session, tenant_id, project_id)
     if constraint is None:
         raise NotFoundError("约束集不存在")
-
-    previous = (
-        await session.execute(
-            select(TenderConstraint)
-            .where(
-                TenderConstraint.tenant_id == tenant_id,
-                TenderConstraint.project_id == project_id,
-                TenderConstraint.version < constraint.version,
-            )
-            .order_by(TenderConstraint.version.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
 
     current_existing = {
         row.requirement_key: row
@@ -1017,19 +1182,31 @@ async def build_compliance_responses(
         ).scalars()
     }
     previous_rows: dict[str, ComplianceResponse] = {}
-    if previous is not None:
-        previous_rows = {
-            row.requirement_key: row
-            for row in (
-                await session.execute(
-                    select(ComplianceResponse).where(
-                        ComplianceResponse.tenant_id == tenant_id,
-                        ComplianceResponse.project_id == project_id,
-                        ComplianceResponse.constraint_id == previous.id,
-                    )
+    if constraint.version > 1:
+        # 连续上传多份澄清/补遗（如 v1 确认过，v2 未重建响应表就直接上传 v3）时，
+        # 只看 v2 会丢失 v1 全部确认状态；按约束版本倒序遍历所有历史版本并保留每条 key 最新记录。
+        history = (
+            await session.execute(
+                select(ComplianceResponse)
+                .join(
+                    TenderConstraint,
+                    ComplianceResponse.constraint_id == TenderConstraint.id,
                 )
-            ).scalars()
-        }
+                .where(
+                    ComplianceResponse.tenant_id == tenant_id,
+                    ComplianceResponse.project_id == project_id,
+                    TenderConstraint.tenant_id == tenant_id,
+                    TenderConstraint.project_id == project_id,
+                    TenderConstraint.version < constraint.version,
+                )
+                .order_by(
+                    TenderConstraint.version.desc(),
+                    ComplianceResponse.created_at.desc(),
+                )
+            )
+        ).scalars()
+        for hist_row in history:
+            previous_rows.setdefault(hist_row.requirement_key, hist_row)
 
     valid_keys: set[str] = set()
     for kind, category, text, span in _response_items(constraint.payload):
@@ -1132,6 +1309,28 @@ async def list_compliance_responses(
     summary = {status: 0 for status in RESPONSE_STATUSES}
     for row in rows:
         summary[row.response_status] = summary.get(row.response_status, 0) + 1
+    prior_confirmed_count = 0
+    if constraint is not None and not rows and constraint.version > 1:
+        prior_confirmed_count = int(
+            (
+                await session.execute(
+                    select(func.count(func.distinct(ComplianceResponse.requirement_key)))
+                    .join(
+                        TenderConstraint,
+                        ComplianceResponse.constraint_id == TenderConstraint.id,
+                    )
+                    .where(
+                        ComplianceResponse.tenant_id == tenant_id,
+                        ComplianceResponse.project_id == project_id,
+                        TenderConstraint.tenant_id == tenant_id,
+                        TenderConstraint.project_id == project_id,
+                        TenderConstraint.version < constraint.version,
+                        ComplianceResponse.response_status != "pending",
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
     return {
         "items": [
             {
@@ -1153,6 +1352,7 @@ async def list_compliance_responses(
         "total": len(rows),
         "unresolved": summary["pending"] + summary["deviated"] + summary["not_responded"],
         "constraint_version": constraint.version if constraint else None,
+        "prior_confirmed_count": prior_confirmed_count,
     }
 
 
@@ -1170,7 +1370,8 @@ async def update_compliance_response(
 ) -> ComplianceResponse:
     if status is not None and status not in RESPONSE_STATUSES:
         raise ValidationAppError("无效的响应状态")
-    await get_project(session, tenant_id, project_id)
+    project = await get_project(session, tenant_id, project_id)
+    ensure_project_mutable(project, "修改逐条响应")
     latest = await get_latest_constraint(session, tenant_id, project_id)
     if latest is None:
         raise ConflictError("约束集不存在，请先上传并解析招标文件")
@@ -1232,12 +1433,14 @@ async def batch_update_compliance_responses(
     response_ids: list[UUID],
     status: str,
     note: str | None,
+    section_ref: str | None = None,
     user_id: UUID,
 ) -> int:
     """真实标书常有几十上百条要求，逐条点选不现实；批量标记走同一套确认口径。"""
     if status not in RESPONSE_STATUSES:
         raise ValidationAppError("无效的响应状态")
-    await get_project(session, tenant_id, project_id)
+    project = await get_project(session, tenant_id, project_id)
+    ensure_project_mutable(project, "批量更新逐条响应")
     latest = await get_latest_constraint(session, tenant_id, project_id)
     if latest is None:
         raise ConflictError("约束集不存在，请先上传并解析招标文件")
@@ -1257,13 +1460,16 @@ async def batch_update_compliance_responses(
         raise NotFoundError("响应条目不存在")
     if any(row.constraint_id != latest.id for row in rows):
         raise ConflictError("只能修改最新版本的响应条目，请先应用补遗或重新生成")
+    resolved_section_ref: str | None = (
+        (section_ref.strip() or None) if section_ref is not None else None
+    )
     for row in rows:
         _apply_response_update(
             row,
             status=status,
             note=note if note is not None else row.response_note,
             evidence_refs=None,
-            section_ref=row.section_ref,
+            section_ref=resolved_section_ref if section_ref is not None else row.section_ref,
             user_id=user_id,
         )
     await session.commit()

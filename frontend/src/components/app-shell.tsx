@@ -80,6 +80,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const router = useRouter();
   const user = useAuthStore((state) => state.user);
   const [collapsed, setCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const ai = useQuery({
     queryKey: ["ai-status"],
@@ -96,6 +97,11 @@ export function AppShell({ children }: { children: ReactNode }) {
       // 隐私模式下 localStorage 可能不可用，保持默认展开
     }
   }, []);
+
+  // 路由变化后收起移动端「更多」面板，否则跳转后导航仍是展开态、占满首屏。
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [pathname]);
 
   function toggleSidebar() {
     setCollapsed((prev) => {
@@ -121,6 +127,14 @@ export function AppShell({ children }: { children: ReactNode }) {
   const current = allLinks.find(
     (link) => pathname === link.href || pathname.startsWith(`${link.href}/`),
   );
+  // 不在侧边栏里的页面（权限子页、设置、工具页）也要有面包屑名称，不能回落成产品名。
+  const hiddenLabel =
+    [
+      ["/access", "成员与权限"],
+      ["/settings", "账号设置"],
+      ["/file-check", "文件体检"],
+      ["/admin", "平台管理"],
+    ].find(([href]) => pathname === href || pathname.startsWith(`${href}/`))?.[1] ?? null;
 
   async function handleLogout() {
     setLogoutError(null);
@@ -295,7 +309,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <div className="flex min-w-0 items-center gap-3">
               <span className="mono-label hidden text-slate-400 lg:inline">BIDDING /</span>
               <span className="truncate text-sm font-semibold text-slate-800">
-                {current?.label ?? "BidCopilot"}
+                {current?.label ?? hiddenLabel ?? "BidCopilot"}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -324,21 +338,49 @@ export function AppShell({ children }: { children: ReactNode }) {
               </span>
             </div>
           </div>
-          <div className="flex gap-1 overflow-x-auto border-t border-slate-100 px-3 py-2 md:hidden">
-            {allLinks.map((link) => {
-              const active = pathname === link.href || pathname.startsWith(`${link.href}/`);
-              return (
-                <Link
-                  key={link.href}
-                  href={link.href}
-                  className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-xs ${
-                    active ? "bg-slate-900 text-white" : "text-slate-500"
-                  }`}
-                >
-                  {link.label}
-                </Link>
+          {/* 窄屏导航：默认只放 5 个主入口 + 「更多」，避免三行导航吃掉整个首屏。 */}
+          <div className="flex flex-wrap items-center gap-1 border-t border-slate-100 px-3 py-2 md:hidden">
+            {(() => {
+              const primary = allLinks.slice(0, 5);
+              const rest = allLinks.slice(5);
+              const activeInRest = rest.some(
+                (link) => pathname === link.href || pathname.startsWith(`${link.href}/`),
               );
-            })}
+              const shown = mobileNavOpen ? allLinks : primary;
+              return (
+                <>
+                  {shown.map((link) => {
+                    const active =
+                      pathname === link.href || pathname.startsWith(`${link.href}/`);
+                    return (
+                      <Link
+                        key={link.href}
+                        href={link.href}
+                        className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-xs ${
+                          active ? "bg-slate-900 text-white" : "text-slate-500"
+                        }`}
+                      >
+                        {link.label}
+                      </Link>
+                    );
+                  })}
+                  {rest.length ? (
+                    <button
+                      type="button"
+                      aria-expanded={mobileNavOpen}
+                      className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-xs ${
+                        activeInRest && !mobileNavOpen
+                          ? "bg-slate-900 text-white"
+                          : "text-slate-500"
+                      }`}
+                      onClick={() => setMobileNavOpen((value) => !value)}
+                    >
+                      {mobileNavOpen ? "收起" : `更多 ${rest.length}`}
+                    </button>
+                  ) : null}
+                </>
+              );
+            })()}
           </div>
         </header>
         <main className="min-w-0 flex-1 md:overflow-y-auto">

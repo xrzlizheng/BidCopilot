@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">BidCopilot</title>
+  <defs>
+    <linearGradient id="bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1e293b"/>
+      <stop offset="1" stop-color="#070b16"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="20" y1="16" x2="46" y2="50" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e8cf8f"/>
+      <stop offset="1" stop-color="#d4af37"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#bg)"/>
+  <path d="M20 16h17l8 8v24H20V16Z" fill="#f8fafc"/>
+  <path d="M37 16v8h8" fill="#cbd5e1"/>
+  <path d="M25 29h15M25 35h15M25 41h9" stroke="#94a3b8" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="43" cy="43" r="10" fill="#6366f1" stroke="#070b16" stroke-width="3"/>
+  <path d="m39 43 3 3 5-6" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M16 12h8" stroke="url(#mark)" stroke-width="3" stroke-linecap="round"/>
+</svg>

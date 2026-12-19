@@ -7,10 +7,22 @@ import { Bell } from "lucide-react";
 
 import { apiFetch } from "@/lib/api";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
-import type { NotificationListResponse } from "@/lib/types";
+import { formatDateTime } from "@/lib/datetime";
+import type { NotificationItem, NotificationListResponse } from "@/lib/types";
 
-function formatTime(value: string): string {
-  return value.slice(0, 16).replace("T", " ");
+/** 站内信类型 → 展示文案与跳转目标；未知类型兜底为「系统通知」。 */
+function notificationMeta(item: NotificationItem): { label: string; href: string } {
+  const type = item.type ?? "";
+  const projectHref =
+    item.resource_type === "bid_project" && item.resource_id
+      ? `/projects/${item.resource_id}`
+      : "/projects";
+  if (type.startsWith("project_reminder")) return { label: "项目提醒", href: projectHref };
+  if (type === "sync_failed") return { label: "订阅同步失败", href: "/opportunities?new=1" };
+  if (type.startsWith("sync")) return { label: "订阅同步", href: "/opportunities?new=1" };
+  if (type.startsWith("watchlist") || type.startsWith("risk"))
+    return { label: "风险监控", href: projectHref };
+  return { label: "系统通知", href: projectHref };
 }
 
 export function NotificationBell() {
@@ -40,6 +52,15 @@ export function NotificationBell() {
       apiFetch<{ updated: number }>("/notifications/read", {
         method: "POST",
         body: JSON.stringify({ all: true }),
+      }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+  });
+
+  const markRead = useMutation({
+    mutationFn: (id: string) =>
+      apiFetch<{ updated: number }>("/notifications/read", {
+        method: "POST",
+        body: JSON.stringify({ ids: [id] }),
       }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["notifications"] }),
   });
@@ -116,9 +137,18 @@ export function NotificationBell() {
             <p className="px-4 py-6 text-center text-sm text-slate-500">暂无消息。</p>
           ) : (
             <ul className="max-h-80 divide-y divide-slate-100 overflow-y-auto">
-              {items.map((item) => (
+              {items.map((item) => {
+                const meta = notificationMeta(item);
+                return (
                 <li key={item.id} className="px-4 py-3">
-                  <Link href="/opportunities?new=1" onClick={() => setOpen(false)} className="block">
+                  <Link
+                    href={meta.href}
+                    onClick={() => {
+                      setOpen(false);
+                      if (!item.read_at) markRead.mutate(item.id);
+                    }}
+                    className="block"
+                  >
                     <p
                       className={`text-sm ${
                         item.type === "sync_failed"
@@ -134,12 +164,12 @@ export function NotificationBell() {
                       <p className="mt-1 text-xs leading-5 text-slate-500">{item.body}</p>
                     ) : null}
                     <p className="mono-label mt-1 text-slate-400">
-                      {item.type === "sync_failed" ? "订阅同步失败" : "订阅同步"} ·{" "}
-                      {formatTime(item.created_at)}
+                      {meta.label} · {formatDateTime(item.created_at)}
                     </p>
                   </Link>
                 </li>
-              ))}
+                );
+              })}
             </ul>
           )}
           </div>

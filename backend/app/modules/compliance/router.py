@@ -109,13 +109,15 @@ async def get_reports(
     return [ReportSummaryResponse.model_validate(report) for report in reports]
 
 
-@router.get("/projects/{project_id}/compliance/latest", response_model=ReportResponse)
+@router.get("/projects/{project_id}/compliance/latest", response_model=ReportResponse | None)
 async def get_latest(
     project_id: UUID,
     user: CurrentUser = Depends(require_permission("project:read")),
     session: AsyncSession = Depends(get_session),
-) -> ReportResponse:
+) -> ReportResponse | None:
     report, findings = await latest_report(session, user.tenant_id, project_id)
+    if report is None:
+        return None
     findings = await redact_findings_for_user(session, user, findings)
     return ReportResponse(
         id=report.id,

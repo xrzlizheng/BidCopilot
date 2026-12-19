@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -179,7 +179,21 @@ describe("QuoteSheetPanel", () => {
     renderPanel();
 
     expect(await screen.findByText(/尚未生成报价单/)).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("可选；填写后覆盖档位价"), { target: { value: "50000" } });
+    expect(screen.getByRole("button", { name: "生成报价单" })).toBeDisabled();
+    expect(screen.getByRole("link", { name: "去生成报价策略" })).toHaveAttribute("href", "#pricing-strategy");
     expect(screen.queryByText("伍万元整")).toBeNull();
+  });
+
+  it("不可执行的档位即使有价格也不能采用，仍可输入自定义金额", async () => {
+    vi.mocked(apiFetch).mockImplementation(async (path) => path.endsWith("/strategy/latest") ? {
+      ...STRATEGY, tiers: STRATEGY.tiers.map((t) => ({ ...t, status: "insufficient_data", risks: ["低于成本底线"] })),
+    } : QUOTE);
+    renderPanel();
+    expect(await screen.findByText(/当前档位不可用：低于成本底线/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "生成报价单" })).toBeDisabled();
+    fireEvent.change(screen.getByPlaceholderText("可选；填写后覆盖档位价"), { target: { value: "51000" } });
+    expect(screen.getByRole("button", { name: "生成报价单" })).toBeEnabled();
   });
 
   it("生成报价单时提交档位与自定义总价，并渲染大写金额与明细", async () => {
@@ -307,5 +321,20 @@ describe("QuoteSheetPanel", () => {
     expect(body.items).toEqual([
       { name: "软件开发", spec: "含部署", quantity: "2", unit: "项", unit_price: "25000" },
     ]);
+  });
+
+  it("报价明细表保留最小表宽与单行单元格，避免窄屏挤压", async () => {
+    mockApi();
+    renderPanel();
+
+    expect(await screen.findByText("软件开发")).toBeTruthy();
+    const table = screen.getByText("软件开发").closest("table") as HTMLTableElement;
+    expect(table).toHaveClass("min-w-[520px]");
+    for (const header of within(table).getAllByRole("columnheader")) {
+      expect(header).toHaveClass("whitespace-nowrap");
+    }
+    for (const cell of table.querySelectorAll("tbody td")) {
+      expect(cell).toHaveClass("whitespace-nowrap");
+    }
   });
 });

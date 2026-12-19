@@ -503,7 +503,7 @@ CI 四门禁（`.gitlab-ci.yml`）：backend-lint（ruff+mypy app）→ backend-
 
 ### 15.3 审计哈希链受控修复（`modules/audit/service.py` + `app/cli.py`）
 
-- 语义：`recompute_chain(events, key)` 纯函数按断点重算 prev_hash/hash（scheme 跟随该行 v1/v2），只写实际变化的行；`AuditService.repair_chain` 应用后 append `audit.chain.repair` 事件（data 含 from_seq/to_seq/missing_seqs/repaired_count/reason），提交前 `verify_chain` 自检，不过则 rollback。
+- 语义：`recompute_chain(events, key)` 纯函数按断点重算 prev_hash/hash（scheme 跟随该行 v1/v2），只写实际变化的行；`AuditService.repair_chain` 应用后 append `audit.chain.repair` 事件（data 含 from_seq/to_seq/missing_seq_ranges/missing_seqs/missing_seqs_truncated/repaired_count/reason），缺失序号按连续区间压缩，`missing_seqs` 仅保留前 100 个预览；提交前 `verify_chain` 自检，不过则 rollback。
 - CLI：`python -m app.cli repair-audit-chain [--tenant-id <uuid>] [--dry-run]`，缺省遍历全部租户；dry_run 零写入。
 - 背景：历史清理删行导致 prev_hash 断链（`/audit/verify` valid=false）；修复只改链上两列，事件内容不动。
 

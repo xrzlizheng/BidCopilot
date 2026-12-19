@@ -86,42 +86,65 @@ async def snapshot_commitments(
     text = await _project_sections_text(session, tenant_id, project_id)
     values: dict[tuple[str, str], dict[str, Any]] = {}
 
+    price_source: str | None = source if quote_amount is not None else None
+    if quote_amount is None:
+        # 报价单是合同价款的直接依据：优先取最新报价单，其次取决策卡输入，最后从章节正文抽取。
+        from app.core.errors import NotFoundError
+        from app.modules.pricing.quote import latest_quote
+
+        try:
+            quote_row = await latest_quote(
+                session, tenant_id=tenant_id, project_id=project_id
+            )
+        except NotFoundError:
+            quote_row = None
+        if quote_row is not None:
+            quote_amount = quote_row.total_amount
+            price_source = "quote"
     if quote_amount is None and run is not None:
-        quote_amount = _decimal((run.inputs_json or {}).get("quote_amount"))
+        decision_quote = _decimal((run.inputs_json or {}).get("quote_amount"))
+        if decision_quote is not None:
+            quote_amount = decision_quote
+            price_source = "decision-card"
     if quote_amount is None:
         match = QUOTE_RE.search(text)
         if match:
             quote_amount = Decimal(match.group(1).replace(",", "").replace("，", ""))
             if match.group(2) == "万元":
                 quote_amount *= 10000
+            price_source = "section"
     if quote_amount is not None:
         values[("price", COMMITMENT_LABELS["price"])] = {
             "value_text": f"{quote_amount} 元",
             "value_amount": quote_amount,
             "value_days": None,
-            "source": source if run is None else "decision-card",
+            "source": price_source or source,
         }
+    schedule_source = source if duration_days is not None else None
     if duration_days is None:
         match = DURATION_RE.search(text)
         if match:
             duration_days = _duration_days(int(match.group(1)), match.group(2))
+            schedule_source = "section"
     if duration_days is not None:
         values[("schedule", COMMITMENT_LABELS["schedule"])] = {
             "value_text": f"{duration_days} 天",
             "value_amount": None,
             "value_days": duration_days,
-            "source": source,
+            "source": schedule_source or source,
         }
+    warranty_source = source if warranty_days is not None else None
     if warranty_days is None:
         match = WARRANTY_RE.search(text)
         if match:
             warranty_days = _duration_days(int(match.group(1)), match.group(2))
+            warranty_source = "section"
     if warranty_days is not None:
         values[("warranty", COMMITMENT_LABELS["warranty"])] = {
             "value_text": f"{warranty_days} 天",
             "value_amount": None,
             "value_days": warranty_days,
-            "source": source,
+            "source": warranty_source or source,
         }
     for name in personnel or []:
         clean = str(name).strip()
@@ -233,7 +256,8 @@ def compare_contract(
                         "rule_id": "commitment_price_mismatch",
                         "severity": "high",
                         "message": (
-                            f"合同总价 {amount} 元与投标承诺 {commitment.value_amount} 元偏离 {delta:.1%}"
+                            f"合同总价 {amount} 元与投标承诺 {commitment.value_amount} 元偏离 {delta:.1%}；"
+                            "建议以投标承诺价修订合同，或取得招标人书面同意后办理变更，避免背离实质性内容。"
                         ),
                         "legal_basis": "《招标投标法》第四十六条：不得再行订立背离合同实质性内容的其他协议",
                         "evidence_span": {"commitment": commitment.value_text},
@@ -249,7 +273,10 @@ def compare_contract(
                         "kind": "deviation",
                         "rule_id": "commitment_schedule_mismatch",
                         "severity": "medium",
-                        "message": f"合同工期 {days} 天与投标承诺 {commitment.value_days} 天不一致",
+                        "message": (
+                            f"合同工期 {days} 天与投标承诺 {commitment.value_days} 天不一致；"
+                            "建议以承诺工期修订合同，或取得招标人书面同意后变更。"
+                        ),
                         "legal_basis": "招标文件/投标承诺的工期属于合同实质性内容",
                         "evidence_span": {"commitment": commitment.value_text},
                         "clause_id_seq": None,
@@ -264,7 +291,10 @@ def compare_contract(
                         "kind": "deviation",
                         "rule_id": "commitment_warranty_mismatch",
                         "severity": "medium",
-                        "message": f"合同质保期 {days} 天与投标承诺 {commitment.value_days} 天不一致",
+                        "message": (
+                            f"合同质保期 {days} 天与投标承诺 {commitment.value_days} 天不一致；"
+                            "建议以承诺质保期修订合同，或取得招标人书面同意后变更。"
+                        ),
                         "legal_basis": "质保期属于合同实质性内容",
                         "evidence_span": {"commitment": commitment.value_text},
                         "clause_id_seq": None,

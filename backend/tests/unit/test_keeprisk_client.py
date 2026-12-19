@@ -88,6 +88,20 @@ async def test_transport_error(client: KeepRiskClient) -> None:
         await client.query("E_007_1271", {})
 
 
+@respx.mock
+async def test_transport_error_without_message_keeps_exception_type(client: KeepRiskClient) -> None:
+    """ReadTimeout("") 的 str() 为空，消息不能退化成「KeepRisk request failed: 」。"""
+    respx.post("https://keeprisk.test/api/data").mock(side_effect=httpx.ReadTimeout(""))
+
+    with pytest.raises(KeepRiskTransportError) as exc_info:
+        await client.query("E_007_1271", {})
+
+    message = str(exc_info.value)
+    assert message.strip().endswith("ReadTimeout")
+    assert not message.endswith("failed: ")
+
+
+
 async def test_missing_config_raises(tmp_path) -> None:
     client = KeepRiskClient(
         base_url=None,
@@ -98,6 +112,23 @@ async def test_missing_config_raises(tmp_path) -> None:
 
     with pytest.raises(KeepRiskConfigError):
         await client.query("E_007_1271", {})
+
+
+async def test_missing_config_message_is_user_facing(tmp_path) -> None:
+    """配置缺失的提示是给业务用户看的：不暴露环境变量名，并说明找管理员。"""
+    for base_url, app_code in ((None, "app"), ("https://keeprisk.test/api/data", None)):
+        client = KeepRiskClient(
+            base_url=base_url,
+            app_code=app_code,
+            timeout_seconds=1,
+            snapshot_store=LocalSnapshotStore(str(tmp_path)),
+        )
+        with pytest.raises(KeepRiskConfigError) as exc_info:
+            await client.query("E_007_1271", {})
+        message = str(exc_info.value)
+        assert "尚未配置 KeepRisk 接入" in message
+        assert "管理员" in message
+        assert "KEEPRISK_" not in message
 
 
 @respx.mock

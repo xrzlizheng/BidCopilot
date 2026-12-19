@@ -18,7 +18,7 @@ from app.core.errors import (
     ServiceUnavailableError,
     ValidationAppError,
 )
-from app.core.spreadsheet import active_sheet, excel_row
+from app.core.spreadsheet import active_sheet, brand_workbook, excel_row
 from app.db.repository import TenantRepository
 from app.db.session import get_session
 from app.modules.audit.service import AuditService
@@ -55,12 +55,14 @@ from app.modules.contracts.service import (
     load_review_templates,
     split_clauses,
 )
+from app.modules.costs.metering import count_words, record_ai_usage
 from app.modules.costs.service import query_hash, record_gateway_call
 from app.modules.generation.deps import get_llm_client
 from app.modules.generation.llm_client import LLMClient
-from app.modules.identity.deps import require_permission
+from app.modules.identity.deps import require_any_permission, require_permission
 from app.modules.identity.schemas import CurrentUser
 from app.modules.projects.models import BidProject, TenderConstraint
+from app.modules.quota.policy import enforce_ai_piece_limit, enforce_ai_word_limit
 from app.modules.tender.deps import get_ocr_provider
 from app.modules.tender.ocr import IMAGE_SUFFIXES, OcrConfigError, OcrProvider
 from app.modules.tender.parser import ScannedDocumentError, UnsupportedDocumentError
@@ -219,7 +221,7 @@ def _template_integrity_message(exc: IntegrityError) -> str:
 @router.post("/review-templates", response_model=ContractReviewTemplateResponse)
 async def create_contract_review_template(
     payload: ContractTemplateUpsert,
-    user: CurrentUser = Depends(require_permission("project:write")),
+    user: CurrentUser = Depends(require_any_permission("project:write", "compliance:review")),
     session: AsyncSession = Depends(get_session),
 ) -> ContractReviewTemplateResponse:
     """创建租户审查点模板：首版快照 version=1，contract_type 租户内唯一。"""
@@ -277,7 +279,7 @@ async def create_contract_review_template(
 async def update_contract_review_template(
     template_id: UUID,
     payload: ContractTemplateUpsert,
-    user: CurrentUser = Depends(require_permission("project:write")),
+    user: CurrentUser = Depends(require_any_permission("project:write", "compliance:review")),
     session: AsyncSession = Depends(get_session),
 ) -> ContractReviewTemplateResponse:
     """更新租户模板：变更前整体快照（version 递增），可回溯。"""
@@ -319,7 +321,7 @@ async def update_contract_review_template(
 @router.delete("/review-templates/{template_id}", response_model=ContractReviewTemplateResponse)
 async def delete_contract_review_template(
     template_id: UUID,
-    user: CurrentUser = Depends(require_permission("project:write")),
+    user: CurrentUser = Depends(require_any_permission("project:write", "compliance:review")),
     session: AsyncSession = Depends(get_session),
 ) -> ContractReviewTemplateResponse:
     """删除租户模板（版本随 FK CASCADE 清理）；系统模板经 scoped 天然 404。"""
@@ -370,7 +372,7 @@ async def list_contract_template_versions(
 async def revert_contract_review_template(
     template_id: UUID,
     version: int,
-    user: CurrentUser = Depends(require_permission("project:write")),
+    user: CurrentUser = Depends(require_any_permission("project:write", "compliance:review")),
     session: AsyncSession = Depends(get_session),
 ) -> ContractReviewTemplateResponse:
     """回退到指定版本：当前内容先快照为新版本，再按快照覆盖（回退可再回退）。"""
@@ -529,7 +531,7 @@ async def post_contract_review(
     template_ids: str = Form(""),
     review_points: str = Form(""),
     core_purpose: str = Form(""),
-    user: CurrentUser = Depends(require_permission("project:write")),
+    user: CurrentUser = Depends(require_any_permission("project:write", "compliance:review")),
     session: AsyncSession = Depends(get_session),
     ocr_provider: OcrProvider | None = Depends(get_ocr_provider),
 ) -> ContractReviewDetailResponse:
@@ -645,7 +647,7 @@ async def list_tenant_rules(
 async def create_tenant_rule(
     project_id: UUID,
     body: TenantRuleCreate,
-    user: CurrentUser = Depends(require_permission("project:write")),
+    user: CurrentUser = Depends(require_any_permission("project:write", "compliance:review")),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, object]:
     import re as _re
@@ -712,7 +714,7 @@ async def patch_contract_finding(
     project_id: UUID,
     finding_id: UUID,
     body: FindingStatusUpdate,
-    user: CurrentUser = Depends(require_permission("project:write")),
+    user: CurrentUser = Depends(require_any_permission("project:write", "compliance:review")),
     session: AsyncSession = Depends(get_session),
 ) -> ContractReviewDetailResponse:
     if body.status not in {"confirmed", "dismissed"}:
@@ -768,6 +770,7 @@ async def export_contract_review(
     clause_title = {clause.id: f"第{clause.seq}条 {clause.title}" for clause in clauses}
 
     workbook = Workbook()
+    brand_workbook(workbook, title="合同审查清单")
     sheet = active_sheet(workbook)
     sheet.title = "合同审查"
     headers = ["审查结论", "严重度", "消息", "法律依据", "关联条款", "状态", "证据摘录", "免责声明"]
@@ -810,7 +813,7 @@ async def export_contract_review(
 async def post_contract_deep_review(
     project_id: UUID,
     review_id: UUID,
-    user: CurrentUser = Depends(require_permission("project:write")),
+    user: CurrentUser = Depends(require_any_permission("project:write", "compliance:review")),
     session: AsyncSession = Depends(get_session),
     llm_client: LLMClient = Depends(get_llm_client),
 ) -> ContractReviewDetailResponse:
@@ -823,6 +826,9 @@ async def post_contract_deep_review(
     clauses = await get_clauses(session, review_id)
     if not clauses:
         raise ValidationAppError("该审查记录没有条款，无法深度审查")
+    if hasattr(session, "execute"):
+        await enforce_ai_piece_limit(session, user.tenant_id, amount=1)
+        await enforce_ai_word_limit(session, user.tenant_id, amount=0)
     try:
         created, batch_meta = await deep_review_with_llm(
             session, review=review, clauses=clauses, llm_client=llm_client
@@ -836,6 +842,16 @@ async def post_contract_deep_review(
     review.summary_json = {**(review.summary_json or {}), "llm_batches": batch_meta}
     # 先把 LLM findings 落库：计费/审计簿记失败不得把已计费的结论回滚掉。
     await session.commit()
+    output_words = sum(
+        count_words(
+            " ".join(
+                part
+                for part in (item.message, item.legal_basis or "", item.redline or "")
+                if part
+            )
+        )
+        for item in created
+    )
     try:
         await record_gateway_call(
             session,
@@ -851,6 +867,19 @@ async def post_contract_deep_review(
             resource_id=str(review_id),
             created_by=user.id,
         )
+        if hasattr(session, "add"):
+            await record_ai_usage(
+                session,
+                tenant_id=user.tenant_id,
+                project_id=project_id,
+                operation="contract_deep_review",
+                status="ok",
+                piece_count=1,
+                word_count=output_words,
+                model=getattr(llm_client, "model", None),
+                created_by=user.id,
+                commit=False,
+            )
         await AuditService(session).append(
             tenant_id=user.tenant_id,
             actor_id=user.id,
@@ -862,8 +891,6 @@ async def post_contract_deep_review(
         await session.commit()
     except Exception:
         await session.rollback()
-        import logging
-
         logging.getLogger("bidcopilot.contracts").exception(
             "contract deep review bookkeeping failed for review %s", review_id
         )
@@ -878,7 +905,7 @@ async def post_contract_re_review(
     project_id: UUID,
     review_id: UUID,
     file: UploadFile = File(...),
-    user: CurrentUser = Depends(require_permission("project:write")),
+    user: CurrentUser = Depends(require_any_permission("project:write", "compliance:review")),
     session: AsyncSession = Depends(get_session),
     ocr_provider: OcrProvider | None = Depends(get_ocr_provider),
 ) -> ContractReviewDetailResponse:
@@ -991,7 +1018,7 @@ async def post_contract_supplement(
     project_id: UUID,
     review_id: UUID,
     file: UploadFile = File(...),
-    user: CurrentUser = Depends(require_permission("project:write")),
+    user: CurrentUser = Depends(require_any_permission("project:write", "compliance:review")),
     session: AsyncSession = Depends(get_session),
 ) -> ContractReviewDetailResponse:
     """补充协议上传：以原审查条款为基线 diff，变更点落 findings。"""

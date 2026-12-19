@@ -363,6 +363,45 @@ def test_compliance_xlsx_without_branding_unchanged() -> None:
     workbook.close()
 
 
+def test_compliance_exports_use_chinese_rule_and_status_labels() -> None:
+    report = SimpleNamespace(
+        project_id=uuid4(),
+        rule_version="v1",
+        file_hash="deadbeef",
+        created_at=datetime.now(UTC),
+        summary_json={"hard": 1, "soft": 0, "findings": 1, "by_category": {}},
+    )
+    finding = SimpleNamespace(
+        finding_type="HARD",
+        rule_id="DARK-001",
+        category="暗标",
+        message="封面包含企业名称",
+        location={"section_title": "封面"},
+        expected="无企业名称",
+        actual="存在企业名称",
+        basis="暗标规则",
+        suggestion="删除企业名称",
+        status="open",
+        evidence_ref=None,
+    )
+
+    workbook = load_workbook(BytesIO(build_report_xlsx(report, [finding], "合规项目")))
+    summary = workbook["Summary"]
+    assert summary["A7"].value == "硬性规则"
+    assert summary["A8"].value == "提示规则"
+    assert summary["A9"].value == "问题总数"
+    findings = workbook["Findings"]
+    assert findings["A2"].value == "硬性规则"
+    assert findings["J2"].value == "待处理"
+    workbook.close()
+
+    from pypdf import PdfReader
+
+    pdf_text = "".join(page.extract_text() for page in PdfReader(BytesIO(build_report_pdf(report, [finding], "合规项目"))).pages)
+    assert "硬性规则" in pdf_text
+    assert "待处理" in pdf_text
+
+
 def test_compliance_pdf_contains_brand_name() -> None:
     report = SimpleNamespace(
         project_id=uuid4(),

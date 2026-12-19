@@ -14,7 +14,8 @@ from reportlab.pdfbase import pdfmetrics  # type: ignore[import-untyped]
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont  # type: ignore[import-untyped]
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle  # type: ignore[import-untyped]
 
-from app.core.spreadsheet import active_sheet, excel_row
+from app.core.spreadsheet import active_sheet, brand_workbook, excel_row
+from app.modules.compliance.labels import finding_status_label, rule_type_label
 from app.modules.compliance.models import ComplianceReport, Finding
 from app.modules.projects.export_branding import (
     ExportBranding,
@@ -31,6 +32,11 @@ def build_report_xlsx(
     branding: ExportBranding | None = None,
 ) -> bytes:
     workbook = Workbook()
+    brand_workbook(
+        workbook,
+        title="合规预检报告",
+        creator=branding.name if branding else "BidCopilot",
+    )
     summary = active_sheet(workbook)
     summary.title = "Summary"
     summary["A1"] = "BidCopilot 合规预检报告"
@@ -42,9 +48,9 @@ def build_report_xlsx(
     summary.append(excel_row(["规则版本", report.rule_version]))
     summary.append(excel_row(["文件哈希", report.file_hash]))
     summary.append(excel_row(["生成时间", report.created_at.isoformat()]))
-    summary.append(["HARD", report.summary_json.get("hard", 0)])
-    summary.append(["SOFT", report.summary_json.get("soft", 0)])
-    summary.append(["findings", report.summary_json.get("findings", 0)])
+    summary.append(["硬性规则", report.summary_json.get("hard", 0)])
+    summary.append(["提示规则", report.summary_json.get("soft", 0)])
+    summary.append(["问题总数", report.summary_json.get("findings", 0)])
     summary.append(
         excel_row(
             ["分类统计", json.dumps(report.summary_json.get("by_category", {}), ensure_ascii=False)]
@@ -64,7 +70,7 @@ def build_report_xlsx(
         sheet.append(
             excel_row(
                 [
-                    finding.finding_type,
+                    rule_type_label(finding.finding_type),
                     finding.rule_id,
                     finding.category,
                     finding.message,
@@ -73,7 +79,7 @@ def build_report_xlsx(
                     finding.actual or "",
                     finding.basis or "",
                     finding.suggestion or "",
-                    finding.status,
+                    finding_status_label(finding.status),
                     finding.evidence_ref or "",
                 ]
             )
@@ -129,9 +135,9 @@ def build_report_pdf(
         Paragraph(f"文件哈希：{escape(report.file_hash)}", normal),
         Paragraph(f"生成时间：{escape(report.created_at.isoformat())}", normal),
         Paragraph(
-            f"HARD：{report.summary_json.get('hard', 0)}　"
-            f"SOFT：{report.summary_json.get('soft', 0)}　"
-            f"findings：{report.summary_json.get('findings', 0)}",
+            f"硬性规则：{report.summary_json.get('hard', 0)}　"
+            f"提示规则：{report.summary_json.get('soft', 0)}　"
+            f"问题总数：{report.summary_json.get('findings', 0)}",
             normal,
         ),
         Spacer(1, 6 * mm),
@@ -144,20 +150,20 @@ def build_report_pdf(
     for finding in findings:
         location = finding.location or {}
         values = [
-            finding.finding_type,
+            rule_type_label(finding.finding_type),
             finding.rule_id,
             finding.message,
             str(location.get("section_title") or location.get("scope") or ""),
             finding.expected or "",
             finding.actual or "",
             finding.suggestion or "",
-            finding.status,
+            finding_status_label(finding.status),
         ]
         rows.append([Paragraph(escape(str(value)), cell_style) for value in values])
 
     table = Table(
         rows,
-        colWidths=[10 * mm, 22 * mm, 40 * mm, 20 * mm, 24 * mm, 24 * mm, 26 * mm, 10 * mm],
+        colWidths=[10 * mm, 22 * mm, 40 * mm, 20 * mm, 23 * mm, 23 * mm, 24 * mm, 14 * mm],
         repeatRows=1,
     )
     table.setStyle(
@@ -180,5 +186,14 @@ def build_report_pdf(
         )
     )
     buffer = BytesIO()
-    SimpleDocTemplate(buffer, pagesize=A4, leftMargin=12 * mm, rightMargin=12 * mm).build(story)
+    document = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        title=f"合规预检报告 - {project_name}",
+        author=branding.name if branding else "BidCopilot",
+        creator="BidCopilot",
+    )
+    document.build(story)
     return buffer.getvalue()

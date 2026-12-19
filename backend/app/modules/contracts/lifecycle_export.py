@@ -11,7 +11,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from app.core.spreadsheet import active_sheet, excel_row
+from app.core.spreadsheet import active_sheet, brand_workbook, excel_row
 
 LEDGER_TYPE_LABELS = {
     "invoice": "开票",
@@ -39,6 +39,14 @@ def build_ledger_xlsx(
     disclaimer: str,
 ) -> bytes:
     workbook = Workbook()
+    brand_workbook(workbook, title=f"履约台账 {contract_no}")
+    # 与界面口径一致：outstanding = 已开票 - 已收款，负数表示超收。
+    outstanding = summary["outstanding"]
+    outstanding_label = "未收余额"
+    outstanding_value = outstanding
+    if outstanding < 0:
+        outstanding_label = "已超收（收款 > 开票）"
+        outstanding_value = -outstanding
     overview = active_sheet(workbook)
     overview.title = "合同概要"
     overview["A1"] = "BidCopilot 合同履约台账"
@@ -48,7 +56,7 @@ def build_ledger_xlsx(
     overview.append(excel_row(["币种", currency]))
     overview.append(excel_row(["已开票合计", summary["invoice_total"]]))
     overview.append(excel_row(["已收款合计", summary["payment_total"]]))
-    overview.append(excel_row(["未收余额", summary["outstanding"]]))
+    overview.append(excel_row([outstanding_label, outstanding_value]))
     overview.append(excel_row(["声明", disclaimer]))
     overview.column_dimensions["A"].width = 18
     overview.column_dimensions["B"].width = 80
@@ -85,7 +93,7 @@ def build_ledger_xlsx(
     sheet.append(excel_row(["合计", "", row_sum.quantize(Decimal("0.01")), "", "", "", ""]))
     sheet.append(excel_row(["已开票合计", "", summary["invoice_total"], "", "", "", ""]))
     sheet.append(excel_row(["已收款合计", "", summary["payment_total"], "", "", "", ""]))
-    sheet.append(excel_row(["未收余额", "", summary["outstanding"], "", "", "", ""]))
+    sheet.append(excel_row([outstanding_label, "", outstanding_value, "", "", "", ""]))
     for row in sheet.iter_rows(min_row=summary_start, max_row=sheet.max_row):
         row[0].font = Font(bold=True)
     for index, width in enumerate([8, 12, 16, 14, 40, 28, 22], start=1):

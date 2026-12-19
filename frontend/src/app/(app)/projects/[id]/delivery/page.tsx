@@ -5,6 +5,8 @@ import { useQuery } from "@tanstack/react-query";
 
 import { Badge, Button, Card, Loading, PageHeader } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
+import { formatDateTime } from "@/lib/datetime";
+import { projectStatusLabel } from "@/lib/project-status";
 
 type DeliverySummary = {
   project: {
@@ -39,9 +41,10 @@ export default function DeliverySummaryPage({ params }: { params: { id: string }
   const summary = useQuery({
     queryKey: ["delivery-summary", params.id],
     queryFn: () => apiFetch<DeliverySummary>(`/projects/${params.id}/delivery-summary`),
+    refetchOnMount: "always",
   });
 
-  if (summary.isLoading) return <Loading />;
+  if (summary.isLoading || summary.isFetching) return <Loading />;
   if (summary.error) {
     return <Card className="p-6 text-sm text-rose-600">{summary.error.message}</Card>;
   }
@@ -79,7 +82,7 @@ export default function DeliverySummaryPage({ params }: { params: { id: string }
             </div>
           </div>
           <p className="text-xs text-slate-500">
-            生成于 {data.generated_at.slice(0, 16).replace("T", " ")}
+            生成于 {formatDateTime(data.generated_at, { seconds: true })}
           </p>
         </div>
 
@@ -87,7 +90,7 @@ export default function DeliverySummaryPage({ params }: { params: { id: string }
           <h2 className="text-lg font-semibold text-slate-900">{data.project.name}</h2>
           <p className="text-xs text-slate-500">
             项目编号 {data.project.code || "—"} · 采购人 {data.project.buyer || "—"} · 状态{" "}
-            {data.project.status}
+            {projectStatusLabel(data.project.status)}
           </p>
         </div>
 
@@ -108,9 +111,12 @@ export default function DeliverySummaryPage({ params }: { params: { id: string }
         <div className="mt-6">
           <h3 className="text-sm font-semibold text-slate-800">交标自查</h3>
           <p className="mt-1 text-xs text-slate-500">
-            模板 {data.template.name} v{data.template.version}；待确认 {data.readiness.pending}、阻断{" "}
-            {data.readiness.blocked}。
+            模板 {data.template.name} v{data.template.version}；待确认 {data.readiness.pending} 项，已判定阻断 {data.readiness.blocked} 项。
+            未闭环数包括仍待确认的阻断项。完成率包含不适用和已豁免项。
           </p>
+          {data.readiness.blocking_open > 0 && (
+            <p className="mt-2 font-medium text-rose-700">尚有 {data.readiness.blocking_open} 个阻断项未关闭，请先逐项核对，勿直接交标。</p>
+          )}
         </div>
 
         <div className="mt-6">
@@ -122,7 +128,7 @@ export default function DeliverySummaryPage({ params }: { params: { id: string }
                 {data.latest_receipt.receipt_no ? ` · ${data.latest_receipt.receipt_no}` : ""}
               </p>
               <p className="mt-1">
-                递交时间 {data.latest_receipt.submitted_at.slice(0, 16).replace("T", " ")}
+                递交时间 {formatDateTime(data.latest_receipt.submitted_at, { seconds: true })}
               </p>
               {data.latest_receipt.notes ? <p className="mt-1">{data.latest_receipt.notes}</p> : null}
             </div>

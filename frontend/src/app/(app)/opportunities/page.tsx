@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRight,
@@ -20,9 +20,13 @@ import {
 import { Badge, Button, Card, EmptyState, Input, Loading, PageHeader, Select } from "@/components/ui";
 import { OpportunityMatchBadges, type OpportunityMatchSummary } from "@/components/opportunity-match-panel";
 import { OpportunitySubscriptions } from "@/components/opportunity-subscriptions";
+import { OpportunityAutoMatchSettings } from "@/components/opportunity-auto-match-settings";
 import { WebIntelPanel } from "@/components/web-intel-panel";
 import { apiFetch } from "@/lib/api";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { formatDateTime, formatRelativeTime } from "@/lib/datetime";
+import { formatSyncFailure, formatSyncWarnings } from "@/lib/sync-copy";
+import { opportunitySourceLabel } from "@/lib/source-labels";
 import type { ListResponse, OpportunityListItem, SyncRun } from "@/lib/types";
 
 function formatDate(value: string | null): string {
@@ -33,7 +37,11 @@ function formatMoney(value: string | number | null): string {
   if (value === null || value === "") return "—";
   const amount = Number(value);
   if (Number.isNaN(amount)) return String(value);
-  return new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 }).format(amount);
+  // 金额统一带币种、统一两位小数：卡片与详情必须是同一个数，不能一个取整一个带小数。
+  return `CNY ${new Intl.NumberFormat("zh-CN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(amount)}`;
 }
 
 const INFO_TYPES: Record<string, string> = {
@@ -88,6 +96,16 @@ function OpportunitiesView() {
   const [showSubscriptions, setShowSubscriptions] = useState(false);
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  // 被限流后的冷却秒数：期间禁用「同步机会」，避免连续点击加剧上游限流。
+  const [syncCooldown, setSyncCooldown] = useState(0);
+  // 窄屏默认收起筛选，先让用户看到内容。
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  // 条件标签超过 4 条时是否展开，便于逐条移除被折叠的条件。
+  const [chipsExpanded, setChipsExpanded] = useState(false);
+  // 覆盖诊断从失败/未加载恢复后给一次可见反馈，避免用户不清楚重试有没有生效。
+  const [coverageRecovered, setCoverageRecovered] = useState(false);
+  // 相对时间需要"现在"，长会话下定时重算，否则「3 分钟前」会一直停在原值。
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const [newWindowStart, setNewWindowStart] = useState(
     () => new Date(Date.now() - 24 * 3600 * 1000).toISOString(),
@@ -144,19 +162,67 @@ function OpportunitiesView() {
         }),
       }),
     onSuccess: (run) => {
-      setSyncMessage(
-        run.status === "succeeded"
-          ? `同步完成：抓取 ${run.rows_fetched} 条，入库 ${run.rows_upserted} 条，新增 ${run.rows_new} 条。${
-              run.warnings.length
-                ? ` 告警 ${run.warnings.length} 条（${[...new Set(run.warnings.map((w) => w.code))].join("、")}）。`
-                : ""
-            }`
-          : `同步失败：${run.error_code ?? run.status} ${run.error_message ?? ""}`,
-      );
+      if (run.status === "succeeded") {
+        setSyncMessage(
+          `同步完成：抓取 ${run.rows_fetched} 条，入库 ${run.rows_upserted} 条，新增 ${run.rows_new} 条。${formatSyncWarnings(run.warnings)}`,
+        );
+      } else {
+        const failure = formatSyncFailure(run);
+        setSyncMessage(failure.message);
+        if (failure.limited) setSyncCooldown(60);
+      }
       queryClient.invalidateQueries({ queryKey: ["opportunities"] });
     },
     onError: (error) => setSyncMessage(error instanceof Error ? error.message : "同步失败"),
   });
+  // 限流后的冷却倒计时：到点自动恢复按钮，不用用户刷新页面。
+  useEffect(() => {
+    if (syncCooldown <= 0) return;
+    const timer = window.setTimeout(() => setSyncCooldown((value) => value - 1), 1000);
+    return () => window.clearTimeout(timer);
+  }, [syncCooldown]);
+  // 每 30 秒推进一次"现在"，让相对时间保持新鲜（60s 内的变化肉眼可感知，30s 足够）。
+  // 标签页隐藏时暂停，回到前台立刻补一次，避免后台空转。
+  useEffect(() => {
+    let timer: number | null = null;
+    const tick = () => setNowTick(Date.now());
+    const start = () => {
+      if (timer !== null) return;
+      timer = window.setInterval(tick, 30_000);
+    };
+    const stop = () => {
+      if (timer === null) return;
+      window.clearInterval(timer);
+      timer = null;
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        tick();
+        start();
+      } else {
+        stop();
+      }
+    };
+    if (document.visibilityState === "visible") start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+  // 覆盖诊断「曾失败」标记：只有真的坏过再恢复才提示「已恢复」，
+  // 切换筛选引起的正常重新取数不该闪这个徽标。
+  const coverageWasBroken = useRef(false);
+  useEffect(() => {
+    if (coverage.isError) coverageWasBroken.current = true;
+  }, [coverage.isError]);
+  useEffect(() => {
+    if (!coverage.data || !coverageWasBroken.current) return;
+    coverageWasBroken.current = false;
+    setCoverageRecovered(true);
+    const timer = window.setTimeout(() => setCoverageRecovered(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [coverage.data]);
 
   const toggleFavorite = useMutation({
     mutationFn: ({ id, next }: { id: string; next: boolean }) =>
@@ -175,6 +241,11 @@ function OpportunitiesView() {
 
   const totalPages = query.data ? Math.max(1, Math.ceil(query.data.total / query.data.page_size)) : 1;
   const items = query.data?.items ?? [];
+  // 最近一次抓取时间：取本页最新 fetched_at，给用户一个不依赖瞬时徽标的「数据新鲜度」。
+  const latestFetchedAt = items.reduce<string | null>((latest, item) => {
+    if (!item.fetched_at) return latest;
+    return !latest || item.fetched_at > latest ? item.fetched_at : latest;
+  }, null);
   const advancedFilterCount = [
     region.trim(),
     industry.trim(),
@@ -184,6 +255,69 @@ function OpportunitiesView() {
     publishTo,
     orderBy !== "publish_at" ? orderBy : "",
   ].filter(Boolean).length;
+  // 窄屏收起筛选时，把生效中的条件写出来，避免用户忘记自己在筛选状态。
+  // 每条都带清除动作：标签可直接点掉，不用展开再改。
+  const resetPage = () => setPage(1);
+  const activeFilters: { label: string; clear: () => void }[] = [
+    q.trim()
+      ? { label: `关键词：${q.trim()}`, clear: () => (setQ(""), resetPage()) }
+      : null,
+    infoType
+      ? {
+          label: `类型：${INFO_TYPES[infoType] ?? infoType}`,
+          clear: () => (setInfoType(""), resetPage()),
+        }
+      : null,
+    favorite ? { label: "仅看收藏", clear: () => (setFavorite(false), resetPage()) } : null,
+    buyerWatch
+      ? { label: "仅看关注采购人", clear: () => (setBuyerWatch(false), resetPage()) }
+      : null,
+    newOnly
+      ? {
+          label: "只看新商机",
+          // newOnly 来自 URL，只能导航回去清除
+          clear: () => {
+            window.location.href = "/opportunities";
+          },
+        }
+      : null,
+    region.trim()
+      ? { label: `地区：${region.trim()}`, clear: () => (setRegion(""), resetPage()) }
+      : null,
+    industry.trim()
+      ? { label: `行业：${industry.trim()}`, clear: () => (setIndustry(""), resetPage()) }
+      : null,
+    budgetMin.trim()
+      ? { label: `预算下限：${budgetMin.trim()}`, clear: () => (setBudgetMin(""), resetPage()) }
+      : null,
+    budgetMax.trim()
+      ? { label: `预算上限：${budgetMax.trim()}`, clear: () => (setBudgetMax(""), resetPage()) }
+      : null,
+    publishFrom
+      ? { label: `发布起：${publishFrom}`, clear: () => (setPublishFrom(""), resetPage()) }
+      : null,
+    publishTo
+      ? { label: `发布止：${publishTo}`, clear: () => (setPublishTo(""), resetPage()) }
+      : null,
+    orderBy !== "publish_at"
+      ? { label: `排序：${orderBy}`, clear: () => (setOrderBy("publish_at"), resetPage()) }
+      : null,
+  ].filter((item): item is { label: string; clear: () => void } => Boolean(item));
+  const activeFilterLabels = activeFilters.map((item) => item.label);
+  const clearAllFilters = () => {    setQ("");
+    setInfoType("");
+    setFavorite(false);
+    setBuyerWatch(false);
+    setRegion("");
+    setIndustry("");
+    setBudgetMin("");
+    setBudgetMax("");
+    setPublishFrom("");
+    setPublishTo("");
+    setOrderBy("publish_at");
+    resetPage();
+    if (newOnly) window.location.href = "/opportunities";
+  };
 
   return (
     <>
@@ -193,16 +327,26 @@ function OpportunitiesView() {
         subtitle="统一情报入口：KeepRisk 数据接口商机与联网检索线索分别标注来源；检索结果需人工核实。"
         actions={
           source === "data" && canSync ? (
-            <div className="flex items-center gap-2">
+            // 窄屏下输入框 + 按钮并排会把「同步机会」挤成两行，改成上下堆叠。
+            <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
               <Input
-                className="w-48"
+                className="w-full sm:w-48"
                 value={keyword}
                 onChange={(event) => setKeyword(event.target.value)}
                 placeholder="同步关键词"
               />
-              <Button onClick={() => sync.mutate()} disabled={sync.isPending}>
+              <Button
+                className="whitespace-nowrap"
+                onClick={() => sync.mutate()}
+                disabled={sync.isPending || syncCooldown > 0}
+                title={syncCooldown > 0 ? `上游限流冷却中，约 ${syncCooldown} 秒后可重试` : undefined}
+              >
                 <Radar size={15} />
-                {sync.isPending ? "同步中…" : "同步机会"}
+                {sync.isPending
+                  ? "同步中…"
+                  : syncCooldown > 0
+                    ? `限流冷却 ${syncCooldown}s`
+                    : "同步机会"}
               </Button>
             </div>
           ) : null
@@ -226,6 +370,9 @@ function OpportunitiesView() {
             className={`tabular rounded-full px-1.5 py-0.5 text-[10px] ${
               source === "data" ? "bg-white/15 text-white" : "bg-slate-100 text-slate-500"
             }`}
+            // 徽标只放数字（窄屏与「联网情报」并排时加前缀会挤压）；
+            // 是「筛选命中」还是「库内总数」在下方统计行里写清楚。
+            title={activeFilters.length ? "当前筛选命中的商机数" : "库内商机总数"}
           >
             {query.data?.total ?? "—"}
           </span>
@@ -256,6 +403,58 @@ function OpportunitiesView() {
         ) : null}
   
         <Card className="mb-4 p-4">
+          {/* 窄屏首屏只有 844px 高，整块筛选会把第一张机会卡片顶到折叠线以下；
+              默认收起，需要时再展开（桌面端始终展示）。 */}
+          <div className="mb-3 flex items-center justify-between sm:hidden">
+            <span className="text-xs text-slate-500">
+              筛选条件{activeFilterLabels.length ? `（${activeFilterLabels.length}）` : ""}
+            </span>
+            <Button
+              type="button"
+              variant="secondary"
+              className="h-8 px-3 text-xs"
+              aria-expanded={filtersOpen}
+              onClick={() => setFiltersOpen((value) => !value)}
+            >
+              {filtersOpen ? "收起" : "展开"}
+            </Button>
+          </div>
+          {!filtersOpen && activeFilters.length ? (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5 sm:hidden">
+              {activeFilters.slice(0, chipsExpanded ? activeFilters.length : 4).map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600 active:bg-slate-200"
+                  aria-label={`移除筛选 ${item.label}`}
+                  onClick={item.clear}
+                >
+                  {item.label}
+                  <span aria-hidden className="text-slate-400">
+                    ×
+                  </span>
+                </button>
+              ))}
+              {activeFilters.length > 4 ? (
+                <button
+                  type="button"
+                  className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-500 underline decoration-dotted underline-offset-2"
+                  aria-expanded={chipsExpanded}
+                  onClick={() => setChipsExpanded((value) => !value)}
+                >
+                  {chipsExpanded ? "收起" : `另 ${activeFilters.length - 4} 项`}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="text-[11px] text-slate-500 underline decoration-dotted underline-offset-2"
+                onClick={clearAllFilters}
+              >
+                清除全部
+              </button>
+            </div>
+          ) : null}
+          <div className={filtersOpen ? "" : "hidden sm:block"}>
           <form
             className="flex flex-wrap items-end gap-3"
             onSubmit={(event) => {
@@ -269,8 +468,12 @@ function OpportunitiesView() {
               <Input
                 className="mt-1.5"
                 value={q}
-                onChange={(event) => setQ(event.target.value)}
-                placeholder="标题关键词"
+                onChange={(event) => {
+                  setQ(event.target.value);
+                  setPage(1);
+                }}
+                placeholder="搜索标题或已缓存正文"
+                aria-describedby="opportunity-search-scope"
               />
             </label>
             <label className="text-xs font-medium text-slate-500">
@@ -448,6 +651,10 @@ function OpportunitiesView() {
               <Search size={14} /> 筛选
             </Button>
           </form>
+          <p id="opportunity-search-scope" className="mt-2 text-xs text-slate-500">
+            关键词仅搜索本地标题和已缓存正文。未缓存正文的公告只匹配标题，筛选不会自动拉取详情。
+          </p>
+          </div>
         </Card>
 
         {showSubscriptions && canSync ? (
@@ -463,22 +670,58 @@ function OpportunitiesView() {
             }}
           />
         ) : null}
+
+        {showSubscriptions && canSync ? <OpportunityAutoMatchSettings /> : null}
   
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-          <span>
-            共 <span className="tabular font-semibold text-slate-800">{query.data?.total ?? 0}</span> 条
-            {q ? ` · 关键词「${q}」` : ""}
-            {infoType ? ` · ${INFO_TYPES[infoType] ?? infoType}` : ""}
-            {newOnly ? " · 仅最近 24 小时新入库" : ""}
+          <span className="flex flex-wrap items-center gap-2">
+            <span>
+              共 <span className="tabular font-semibold text-slate-800">{query.data?.total ?? 0}</span> 条
+              {activeFilters.length ? "（筛选命中）" : ""}
+              {q ? ` · 关键词「${q}」` : ""}
+              {infoType ? ` · ${INFO_TYPES[infoType] ?? infoType}` : ""}
+              {newOnly ? " · 仅最近 24 小时新入库" : ""}
+              {activeFilters.length
+                ? coverage.data
+                  ? ` · 库内共 ${coverage.data.total_opportunities} 条`
+                  : coverage.isError
+                    ? " · 库内总数暂不可用"
+                    : ""
+                : ""}
+            </span>
+            {/* 恢复反馈放在统计行，统计行与覆盖诊断共用同一次请求，一处恢复即两处都恢复。 */}
+            {coverageRecovered ? (
+              <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] text-emerald-700">
+                数据已恢复
+              </span>
+            ) : null}
           </span>
-          <span>来源：KeepRisk · 本页 {items.length} 条</span>
+          {/* 窄屏优先显示「命中数 / 库内数 / 覆盖诊断」，来源与本页条数属次要信息，避免这一行折成 3 行。 */}
+          <span className="hidden sm:inline">
+            本页 {items.length} 条
+            {latestFetchedAt
+              ? ` · 本页最近抓取 ${formatRelativeTime(latestFetchedAt, new Date(nowTick))}（${formatDateTime(latestFetchedAt)}）`
+              : ""}
+          </span>
           {coverage.data ? (
             <span>
               覆盖诊断：{coverage.data.active_subscriptions} 个启用订阅 · 零命中{" "}
               {coverage.data.items.filter((item) => item.zero_hit).length} 个 · 库内{" "}
               {coverage.data.total_opportunities} 条
             </span>
-          ) : null}
+          ) : coverage.isFetching || coverage.isLoading ? (
+            <span className="text-slate-400">覆盖诊断加载中…</span>
+          ) : (
+            // 失败或未加载（idle）都要给入口，否则用户只能刷新整页。
+            <button
+              type="button"
+              className="text-xs text-amber-700 underline decoration-dotted underline-offset-2 disabled:opacity-60"
+              onClick={() => coverage.refetch()}
+              disabled={coverage.isFetching}
+            >
+              {coverage.isError ? "覆盖诊断暂不可用，点击重试" : "覆盖诊断未加载，点击重试"}
+            </button>
+          )}
         </div>
   
         {query.isLoading ? (
@@ -487,7 +730,9 @@ function OpportunitiesView() {
           <div className="text-sm text-rose-600">{query.error.message}</div>
         ) : items.length === 0 ? (
           <Card>
-            <EmptyState text="暂无机会。管理员可先执行同步。" />
+            <EmptyState
+              text={activeFilters.length ? "未找到符合筛选条件的机会，请调整关键词或其他条件。" : "暂无机会。管理员可先执行同步。"}
+            />
           </Card>
         ) : (
           <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
@@ -496,21 +741,27 @@ function OpportunitiesView() {
                 key={item.id}
                 className="group flex flex-col p-4 transition hover:border-aurora-500/35 hover:shadow-glow"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
+                {/* 徽标多时（招标 + 命中 + 决策 + 匹配 + 命中分组 + 正文状态）必须换行，
+                    否则会横向溢出并压到标题上。 */}
+                <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <Badge tone={item.source === "demo" ? "amber" : "slate"}>{opportunitySourceLabel(item.source)}</Badge>
                     <Badge tone={INFO_TONES[item.info_type] ?? "slate"}>
                       {INFO_TYPES[item.info_type] ?? item.info_type}
                     </Badge>
-                    {typeof item.match_hits === "number" ? (
+                    {item.info_type !== "award" && typeof item.match_hits === "number" ? (
                       <Badge tone={item.match_hits > 0 ? "green" : "slate"}>
                         命中 {item.match_hits} 项
                       </Badge>
                     ) : null}
-                    <OpportunityMatchBadges match={item.match} />
+                    {/* 中标公告已定标，投标匹配度对它没有意义，不显示匹配徽标。 */}
+                    {item.info_type !== "award" ? <OpportunityMatchBadges match={item.match} /> : null}
                   </div>
-                  <Badge tone={item.detail_status === "full" ? "green" : "amber"}>
-                    {item.detail_status === "full" ? "正文已拉取" : "列表口径"}
-                  </Badge>
+                  <span className="shrink-0">
+                    <Badge tone={item.detail_status === "full" ? "green" : "amber"}>
+                      {item.detail_status === "full" ? "正文已拉取" : "列表口径"}
+                    </Badge>
+                  </span>
                 </div>
                 <Link
                   href={`/opportunities/${item.id}`}
@@ -552,10 +803,25 @@ function OpportunitiesView() {
                 </div>
                 <div className="mt-4 flex items-end justify-between border-t border-slate-100 pt-3">
                   <div>
-                    <p className="mono-label text-slate-400">BUDGET</p>
-                    <p className="tabular mt-1 text-lg font-semibold text-slate-900">
-                      {formatMoney(item.budget_amount)}
+                    {/* 中标类公告几乎没有预算，但有中标金额：显示用户真正关心的那个数。 */}
+                    <p className="mono-label text-slate-400">
+                      {item.info_type === "award" ? "WON AMOUNT" : "BUDGET"}
                     </p>
+                    {item.info_type === "award" ? (
+                      item.win_bid_amount === null || item.win_bid_amount === undefined ? (
+                        <p className="mt-1 text-xs text-slate-400">公告未披露中标金额</p>
+                      ) : (
+                        <p className="tabular mt-1 text-lg font-semibold text-slate-900">
+                          {formatMoney(item.win_bid_amount)}
+                        </p>
+                      )
+                    ) : item.budget_amount === null || item.budget_amount === undefined ? (
+                      <p className="mt-1 text-xs text-slate-400">公告未披露预算</p>
+                    ) : (
+                      <p className="tabular mt-1 text-lg font-semibold text-slate-900">
+                        {formatMoney(item.budget_amount)}
+                      </p>
+                    )}
                   </div>
                   <div className="flex items-center gap-1">
                     <button

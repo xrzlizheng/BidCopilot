@@ -13,12 +13,13 @@ from app.core.like import like_contains, like_prefix
 from app.core.region import filter_terms
 from app.db.locks import advisory_lock
 from app.db.session import get_session
+from app.modules.access.service import AuthzService
 from app.modules.audit.service import AuditService
 from app.modules.costs.quota import release_paid_call, reserve_paid_call
 from app.modules.costs.service import query_hash, record_gateway_call
 from app.modules.gateway.company_adapter import KeepRiskCompanyIntelAdapter
 from app.modules.gateway.deps import get_company_intel_adapter, get_keeprisk_adapter
-from app.modules.gateway.keeprisk_adapter import KeepRiskTenderAdapter
+from app.modules.gateway.keeprisk_adapter import KeepRiskTenderAdapter, OpportunityQuery
 from app.modules.identity.deps import require_permission
 from app.modules.identity.schemas import CurrentUser
 from app.modules.opportunities.auto_match import (
@@ -29,6 +30,7 @@ from app.modules.opportunities.auto_match import (
     update_auto_match_settings,
 )
 from app.modules.opportunities.buyer_intel import get_buyer_intel, sync_buyer_intel
+from app.modules.opportunities.detail_fields import extract_project_code
 from app.modules.opportunities.matching import (
     MatchPreference,
     count_match_hits,
@@ -75,6 +77,7 @@ from app.modules.opportunities.schemas import (
     SyncRunResponse,
 )
 from app.modules.opportunities.sync import OpportunitySyncService, get_sync_run
+from app.modules.projects.repository import ProjectRepository
 
 logger = logging.getLogger("bidcopilot.opportunities")
 
@@ -108,7 +111,13 @@ async def list_opportunities(
     repo = OpportunityRepository(session, user.tenant_id)
     statement = repo.scoped(select(Opportunity))
     if q:
-        statement = statement.where(Opportunity.title.ilike(like_contains(q), escape="\\"))
+        pattern = like_contains(q)
+        statement = statement.where(
+            or_(
+                Opportunity.title.ilike(pattern, escape="\\"),
+                Opportunity.content_text.ilike(pattern, escape="\\"),
+            )
+        )
     if region:
         # 能唯一确定的行政区（省名、带「市」的地级市、全国唯一的区县）用前缀匹配，
         # 避免「南」命中南京/济南/南宁；其余（如「朝阳」可能指北京朝阳区或辽宁
@@ -379,13 +388,15 @@ async def get_coverage(
     for subscription in subscriptions:
         preference = preference_from_query(subscription.query_json or {})
         if not preference.has_conditions:
+            # 无条件的订阅是「全量抓取」：按定义覆盖全部在库商机，
+            # 报成 zero_hit 会让用户以为自己刚建的订阅坏了（列表页显示「零命中 N 个」）。
             items.append(
                 CoverageItem(
                     subscription_id=subscription.id,
                     name=subscription.name,
                     keywords=[],
-                    matched=0,
-                    zero_hit=True,
+                    matched=total,
+                    zero_hit=False,
                 )
             )
             continue
@@ -511,9 +522,10 @@ async def get_opportunity(
     repo = OpportunityRepository(session, user.tenant_id)
     opportunity = await repo.get_or_404(opportunity_id)
     detail_error: dict[str, str] | None = None
+    backfilled: str | None = None
 
     # 用 is not None 而非 bool()：后者不收缩类型，后面 fetch_detail([source_id]) 会报 Optional
-    should_fetch = opportunity.source_id is not None and (
+    should_fetch = opportunity.source != "demo" and opportunity.source_id is not None and (
         opportunity.detail_status not in {"full", "attachment"}
         and (opportunity.detail_status != "failed" or refresh)
     )
@@ -581,6 +593,13 @@ async def get_opportunity(
                                 opportunity.content_html = item.content_html
                                 opportunity.content_text = item.content_text
                                 opportunity.content_fetched_at = item.content_fetched_at
+                                # 中标/合同类公告的列表口径常常没有项目编号，而正文里写了。
+                                # 只在字段为空时按严格规则回填，并留审计，绝不覆盖列表值。
+                                if not opportunity.project_code:
+                                    extracted = extract_project_code(item.content_text)
+                                    if extracted:
+                                        opportunity.project_code = extracted
+                                        backfilled = extracted
                             else:
                                 # 附件原文：明确清空正文，避免把存储路径当正文展示
                                 opportunity.content_html = None
@@ -607,6 +626,19 @@ async def get_opportunity(
                             resource_id=str(opportunity.id),
                             data=detail_error,
                         )
+                    if backfilled:
+                        await AuditService(session).append(
+                            tenant_id=user.tenant_id,
+                            actor_id=user.id,
+                            action="opportunity.project_code_backfilled",
+                            resource_type="opportunity",
+                            resource_id=str(opportunity.id),
+                            data={
+                                "field": "project_code",
+                                "value": backfilled,
+                                "source": "content_text",
+                            },
+                        )
                     await session.commit()
                     await session.refresh(opportunity)
 
@@ -631,8 +663,12 @@ async def get_opportunity(
         ).scalar_one()
     )
     base = OpportunityListItem.model_validate(opportunity).model_dump()
+    linked = None
+    if AuthzService.can_capability(user, "project:read").allow:
+        linked = await ProjectRepository(session, user.tenant_id).first_for_opportunity(opportunity.id)
     return OpportunityDetail(
         **base,
+        linked_project_id=linked.id if linked else None,
         content_html=opportunity.content_html,
         content_text=opportunity.content_text,
         content_fetched_at=opportunity.content_fetched_at,
@@ -775,6 +811,57 @@ async def get_sync(
     if run is None:
         raise NotFoundError()
     return SyncRunResponse.model_validate(run)
+
+
+@router.post("/sync/{run_id}/retry", response_model=SyncRunResponse)
+async def retry_sync(
+    run_id: UUID,
+    user: CurrentUser = Depends(require_permission("opportunity:sync")),
+    session: AsyncSession = Depends(get_session),
+    adapter: KeepRiskTenderAdapter = Depends(get_keeprisk_adapter),
+) -> SyncRunResponse:
+    """用失败同步的原始查询重跑一次。
+
+    没有这个入口时，用户在「数据运营」看到失败只能回机会中心手工重填查询参数；
+    这里复用原 query_json，锁定范围与原查询一致。
+    """
+    previous = await get_sync_run(session, user.tenant_id, run_id)
+    if previous is None:
+        raise NotFoundError()
+    if previous.status not in {"failed", "succeeded", "empty"}:
+        raise ConflictError("该同步仍在执行中，不能重跑")
+    OpportunityQuery.from_json(previous.query_json)
+    lock_key = f"opportunity-sync:{user.tenant_id}:{query_hash(previous.query_json)}"
+    async with advisory_lock(lock_key) as acquired:
+        if not acquired:
+            raise ConflictError("相同查询的同步正在执行中，请稍后重试")
+        run = SourceSyncRun(
+            tenant_id=user.tenant_id,
+            source=previous.source,
+            pcode=previous.pcode,
+            query_json=previous.query_json,
+            status="queued",
+            created_by=user.id,
+        )
+        session.add(run)
+        await session.commit()
+        await session.refresh(run)
+        run = await OpportunitySyncService(session, adapter).run(run.id)
+    response = SyncRunResponse.model_validate(run)
+    try:
+        await AuditService(session).append(
+            tenant_id=user.tenant_id,
+            actor_id=user.id,
+            action="opportunity.sync_retried",
+            resource_type="source_sync_run",
+            resource_id=str(run.id),
+            data={"retried_from": str(previous.id), "status": run.status},
+        )
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        logger.exception("opportunity sync retry audit failed for run %s", run.id)
+    return response
 
 
 @router.get("/{opportunity_id}/buyer-intel", response_model=OpportunityBuyerIntelResponse)

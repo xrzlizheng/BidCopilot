@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { Button } from "@/components/ui";
@@ -77,5 +77,29 @@ describe("ConfirmDialog 二次确认", () => {
     fireEvent.keyDown(window, { key: "Escape" });
 
     await waitFor(() => expect(onResult).toHaveBeenCalledWith(false));
+  });
+
+  it("Tab 与 Shift+Tab 在对话框内循环，关闭后焦点回到触发按钮", async () => {
+    const onResult = vi.fn();
+    setup(onResult);
+    const trigger = screen.getByRole("button", { name: "删除" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const dialog = await screen.findByRole("dialog");
+    const cancel = within(dialog).getByRole("button", { name: "取消" });
+    const confirm = within(dialog).getByRole("button", { name: "确定" });
+    await waitFor(() => expect(document.activeElement).toBe(confirm));
+
+    fireEvent.keyDown(window, { key: "Tab" });
+    expect(document.activeElement).toBe(cancel);
+    fireEvent.keyDown(window, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(confirm);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(trigger);
+    });
   });
 });

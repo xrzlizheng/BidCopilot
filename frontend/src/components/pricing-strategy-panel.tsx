@@ -5,6 +5,8 @@ import { useState } from "react";
 
 import { Badge, Button, Card, ErrorState, Input } from "@/components/ui";
 import { ApiError, apiFetch } from "@/lib/api";
+import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { pricingSourceLabel } from "@/lib/source-labels";
 
 export type PricingWinRate = {
   status: string;
@@ -165,6 +167,11 @@ function signedPercent(value: string | null | undefined): string {
 
 export function PricingStrategyPanel({ projectId }: { projectId: string }) {
   const queryClient = useQueryClient();
+  const user = useAuthStore((state) => state.user);
+  const canApprovePricing =
+    !user ||
+    (hasPermission(user.permissions, "project:write") &&
+      hasPermission(user.permissions, "project:approve"));
   const [quote, setQuote] = useState("");
   const [otherDirectCost, setOtherDirectCost] = useState("");
   const [laborRole, setLaborRole] = useState("");
@@ -216,7 +223,7 @@ export function PricingStrategyPanel({ projectId }: { projectId: string }) {
   const band = priceBand.data?.price_band;
 
   return (
-    <Card className="mt-4 p-5" aria-label="报价策略面板">
+    <Card id="pricing-strategy" className="mt-4 scroll-mt-72 p-5" aria-label="报价策略面板">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex flex-wrap items-center gap-2">
@@ -256,11 +263,21 @@ export function PricingStrategyPanel({ projectId }: { projectId: string }) {
           <Input className="mt-1" value={laborDays} onChange={(event) => setLaborDays(event.target.value)} placeholder="如 20" />
         </label>
         <div className="flex items-end">
-          <Button onClick={() => generate.mutate()} disabled={generate.isPending} aria-label="生成报价策略">
+          <Button
+            onClick={() => generate.mutate()}
+            disabled={!canApprovePricing || generate.isPending}
+            title={!canApprovePricing ? "测算报价策略与查看底价需项目审批权限" : undefined}
+            aria-label="生成报价策略"
+          >
             {generate.isPending ? "测算中…" : "生成/重算策略"}
           </Button>
         </div>
       </div>
+      {!canApprovePricing ? (
+        <p className="mt-3 rounded-lg bg-slate-100 px-3 py-2 text-xs text-slate-600">
+          当前角色无项目审批权限，报价测算、成本底线与毛利率明细已脱敏保护。
+        </p>
+      ) : null}
 
       {latest.isError && !(latest.error instanceof ApiError && latest.error.status === 404) ? (
         <ErrorState error={latest.error} onRetry={() => latest.refetch()} />
@@ -326,23 +343,23 @@ export function PricingStrategyPanel({ projectId }: { projectId: string }) {
 
           {strategy.tiers.length > 0 ? (
             <div className="mt-4 overflow-x-auto">
-              <table className="min-w-full text-sm">
+              <table className="w-full min-w-[620px] text-sm">
                 <thead className="border-b border-slate-200 text-left text-xs uppercase tracking-wide text-slate-500">
                   <tr>
-                    <th className="py-2 pr-3">方案</th>
-                    <th className="py-2 pr-3">建议价（元）</th>
-                    <th className="py-2 pr-3">定价依据</th>
-                    <th className="py-2 pr-3">净利率</th>
-                    <th className="py-2 pr-3">相对预算折扣</th>
-                    <th className="py-2 pr-3">粗略赢率</th>
-                    <th className="py-2">理由与风险</th>
+                    <th className="whitespace-nowrap py-2 pr-3">方案</th>
+                    <th className="whitespace-nowrap py-2 pr-3">建议价（元）</th>
+                    <th className="whitespace-nowrap py-2 pr-3">定价依据</th>
+                    <th className="whitespace-nowrap py-2 pr-3">净利率</th>
+                    <th className="whitespace-nowrap py-2 pr-3">相对预算折扣</th>
+                    <th className="whitespace-nowrap py-2 pr-3">粗略赢率</th>
+                    <th className="whitespace-nowrap py-2">理由与风险</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {strategy.tiers.map((tier) => (
                     <tr key={tier.tier}>
-                      <td className="py-2 pr-3 font-medium">{tier.label}</td>
-                      <td className="py-2 pr-3">{money(tier.price)}</td>
+                      <td className="whitespace-nowrap py-2 pr-3 font-medium">{tier.label}</td>
+                      <td className="whitespace-nowrap py-2 pr-3">{money(tier.price)}</td>
                       <td className="py-2 pr-3 text-xs">
                         <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">
                           {priceSourceLabel(tier.price_source)}
@@ -351,9 +368,9 @@ export function PricingStrategyPanel({ projectId }: { projectId: string }) {
                           <p className="mt-1 text-slate-500">成本加成 {money(tier.cost_plus_price)}</p>
                         ) : null}
                       </td>
-                      <td className="py-2 pr-3">{percent(tier.net_margin ?? tier.target_margin)}</td>
-                      <td className="py-2 pr-3">{percent(tier.discount_rate)}</td>
-                      <td className="py-2 pr-3">{percent(tier.win_rate)}</td>
+                      <td className="whitespace-nowrap py-2 pr-3">{percent(tier.net_margin ?? tier.target_margin)}</td>
+                      <td className="whitespace-nowrap py-2 pr-3">{percent(tier.discount_rate)}</td>
+                      <td className="whitespace-nowrap py-2 pr-3">{percent(tier.win_rate)}</td>
                       <td className="py-2 text-xs text-slate-600">
                         <p>{tier.reason}</p>
                         {tier.clamp_notes && tier.clamp_notes.length > 0 ? (
@@ -371,24 +388,24 @@ export function PricingStrategyPanel({ projectId }: { projectId: string }) {
           {strategy.sensitivity?.rows.length ? (
             <div className="mt-4 overflow-x-auto">
               <h3 className="text-sm font-medium">报价敏感性（±3% / ±5% / ±8%）</h3>
-              <table className="mt-2 min-w-full text-sm">
+              <table className="mt-2 w-full min-w-[560px] text-sm">
                 <thead className="border-b border-slate-200 text-left text-xs uppercase tracking-wide text-slate-500">
                   <tr>
-                    <th className="py-2 pr-3">报价变动</th>
-                    <th className="py-2 pr-3">报价（元）</th>
-                    <th className="py-2 pr-3">净利率</th>
-                    <th className="py-2 pr-3">赢率估计</th>
-                    <th className="py-2">价格位置</th>
+                    <th className="whitespace-nowrap py-2 pr-3">报价变动</th>
+                    <th className="whitespace-nowrap py-2 pr-3">报价（元）</th>
+                    <th className="whitespace-nowrap py-2 pr-3">净利率</th>
+                    <th className="whitespace-nowrap py-2 pr-3">赢率估计</th>
+                    <th className="whitespace-nowrap py-2">价格位置</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {strategy.sensitivity.rows.map((row) => (
                     <tr key={row.change_rate}>
-                      <td className="py-2 pr-3">{signedPercent(row.change_rate)}</td>
-                      <td className="py-2 pr-3">{money(row.quote_amount)}</td>
-                      <td className={`py-2 pr-3 ${row.below_cost ? "font-medium text-rose-700" : ""}`}>{percent(row.net_margin)}</td>
-                      <td className="py-2 pr-3">{percent(row.win_rate)}</td>
-                      <td className="py-2 text-xs text-slate-600">{row.band_position}</td>
+                      <td className="whitespace-nowrap py-2 pr-3">{signedPercent(row.change_rate)}</td>
+                      <td className="whitespace-nowrap py-2 pr-3">{money(row.quote_amount)}</td>
+                      <td className={`whitespace-nowrap py-2 pr-3 ${row.below_cost ? "font-medium text-rose-700" : ""}`}>{percent(row.net_margin)}</td>
+                      <td className="whitespace-nowrap py-2 pr-3">{percent(row.win_rate)}</td>
+                      <td className="whitespace-nowrap py-2 text-xs text-slate-600">{row.band_position}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -406,7 +423,14 @@ export function PricingStrategyPanel({ projectId }: { projectId: string }) {
           </div>
 
           <p className="mt-3 text-xs text-slate-500">
-            成本参数来源：{strategy.cost.source_labels.rates ?? "未配置"}；目标利润率档位来源：{strategy.assumptions.target_margins_source}
+            成本参数来源：
+            {strategy.cost.source_labels.rates
+              ? pricingSourceLabel(strategy.cost.source_labels.rates)
+              : "未配置"}
+            ；目标利润率档位来源：
+            {strategy.assumptions.target_margins_source
+              ? pricingSourceLabel(strategy.assumptions.target_margins_source)
+              : "未配置"}
           </p>
         </>
       ) : band ? (

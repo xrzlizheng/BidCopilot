@@ -4,6 +4,7 @@ import { ArrowDown, ArrowUp, ImageIcon, List, Plus, Table2, Trash2 } from "lucid
 
 import { Button, Input } from "@/components/ui";
 import { AuthedImage } from "@/components/authed-image";
+import { useConfirm } from "@/components/confirm-dialog";
 import type { KnowledgeImageAsset } from "@/lib/types";
 
 type Block = Record<string, any>;
@@ -12,17 +13,83 @@ export function SectionBlockEditor({
   blocks,
   onChange,
   images,
+  readOnly = false,
 }: {
   blocks: Block[];
   onChange: (blocks: Block[]) => void;
   images: KnowledgeImageAsset[];
+  readOnly?: boolean;
 }) {
+  const confirm = useConfirm();
+
   function update(index: number, next: Block) {
     onChange(blocks.map((block, current) => (current === index ? next : block)));
   }
 
-  function remove(index: number) {
+  function blockHasContent(block: Block): boolean {
+    if (block.type === "paragraph") return Boolean(String(block.text ?? "").trim());
+    if (block.type === "bullets") {
+      return (block.items ?? []).some((item: unknown) => String(item ?? "").trim());
+    }
+    if (block.type === "table") {
+      return (
+        Boolean(String(block.caption ?? "").trim()) ||
+        (block.rows ?? []).some((row: string[]) =>
+          (row ?? []).some((cell) => String(cell ?? "").trim()),
+        )
+      );
+    }
+    return Boolean(block.image_id);
+  }
+
+  async function remove(index: number) {
+    const block = blocks[index];
+    if (block && blockHasContent(block)) {
+      const ok = await confirm({
+        title: "删除该内容块？",
+        description: "块内已填写的内容将一并删除，原内容不会自动恢复。",
+        confirmText: "删除块",
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
     onChange(blocks.filter((_, current) => current !== index));
+  }
+
+  async function removeLastRow(index: number, block: Block) {
+    const rows: string[][] = block.rows ?? [];
+    const lastRow = rows[rows.length - 1] ?? [];
+    if (lastRow.some((cell) => String(cell ?? "").trim())) {
+      const ok = await confirm({
+        title: "删除表格末行？",
+        description: `表格「${block.caption || "未命名表格"}」末行已填写内容，删除后会丢失。`,
+        confirmText: "删除末行",
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
+    update(index, { ...block, rows: rows.slice(0, -1) });
+  }
+
+  async function removeLastColumn(index: number, block: Block) {
+    const headers: string[] = block.headers ?? [];
+    const column = headers.length - 1;
+    const rows: string[][] = block.rows ?? [];
+    const header = headers[column] ?? `第 ${column + 1} 列`;
+    if (rows.some((row) => String(row?.[column] ?? "").trim())) {
+      const ok = await confirm({
+        title: "删除表格末列？",
+        description: `表格「${block.caption || "未命名表格"}」末列（${header}）已填写内容，删除后会丢失。`,
+        confirmText: "删除末列",
+        tone: "danger",
+      });
+      if (!ok) return;
+    }
+    update(index, {
+      ...block,
+      headers: headers.slice(0, -1),
+      rows: rows.map((row: string[]) => row.slice(0, -1)),
+    });
   }
 
   function move(index: number, direction: -1 | 1) {
@@ -51,7 +118,11 @@ export function SectionBlockEditor({
   }
 
   return (
-    <div className="space-y-3">
+    <fieldset
+      disabled={readOnly}
+      className="min-w-0 space-y-3 border-0 p-0"
+      aria-label={readOnly ? "章节内容（只读）" : "章节内容"}
+    >
       <div className="flex flex-wrap items-center gap-2">
         <Button type="button" variant="secondary" onClick={addParagraph}>
           <Plus size={14} /> 段落
@@ -118,7 +189,7 @@ export function SectionBlockEditor({
               <button
                 type="button"
                 className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                onClick={() => remove(index)}
+                onClick={() => void remove(index)}
                 aria-label="删除块"
               >
                 <Trash2 size={14} />
@@ -185,12 +256,7 @@ export function SectionBlockEditor({
                 <Button
                   type="button"
                   variant="secondary"
-                  onClick={() =>
-                    update(index, {
-                      ...block,
-                      rows: (block.rows ?? []).slice(0, -1),
-                    })
-                  }
+                  onClick={() => void removeLastRow(index, block)}
                   disabled={(block.rows ?? []).length === 0}
                 >
                   删除末行
@@ -198,13 +264,7 @@ export function SectionBlockEditor({
                 <Button
                   type="button"
                   variant="secondary"
-                  onClick={() =>
-                    update(index, {
-                      ...block,
-                      headers: (block.headers ?? []).slice(0, -1),
-                      rows: (block.rows ?? []).map((row: string[]) => row.slice(0, -1)),
-                    })
-                  }
+                  onClick={() => void removeLastColumn(index, block)}
                   disabled={(block.headers ?? []).length <= 1}
                 >
                   删除末列
@@ -215,7 +275,7 @@ export function SectionBlockEditor({
                   <thead>
                     <tr>
                       {(block.headers ?? []).map((header: string, col: number) => (
-                        <th key={col} className="p-1">
+                        <th key={col} className="min-w-[130px] p-1">
                           <Input
                             value={header}
                             onChange={(event) => {
@@ -232,7 +292,7 @@ export function SectionBlockEditor({
                     {(block.rows ?? []).map((row: string[], rowIndex: number) => (
                       <tr key={rowIndex}>
                         {(block.headers ?? []).map((_: string, col: number) => (
-                          <td key={col} className="p-1">
+                          <td key={col} className="min-w-[130px] p-1">
                             <Input
                               value={row[col] ?? ""}
                               onChange={(event) => {
@@ -287,8 +347,10 @@ export function SectionBlockEditor({
       ))}
 
       <p className="text-[11px] text-slate-400">
-        表格支持增删行列与单元格编辑；图片只能从企业知识库选择，保存后按格式模板导出。
+        {readOnly
+          ? "只读视图：当前角色没有章节编辑权限。"
+          : "表格支持增删行列与单元格编辑；图片只能从企业知识库选择，保存后按格式模板导出。"}
       </p>
-    </div>
+    </fieldset>
   );
 }

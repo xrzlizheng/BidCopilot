@@ -7,16 +7,39 @@ import { Play, Radar, Trash2 } from "lucide-react";
 import { Badge, Button, Card, EmptyState, Input, Loading } from "@/components/ui";
 import { useConfirm } from "@/components/confirm-dialog";
 import { apiFetch } from "@/lib/api";
+import { formatErrorCode } from "@/lib/error-labels";
+import { formatDateTime } from "@/lib/datetime";
+import { formatSyncWarnings } from "@/lib/sync-copy";
 import type { ListResponse, OpportunitySubscription, SyncRun } from "@/lib/types";
 
 function formatRun(value: string | null): string {
-  return value ? value.slice(0, 16).replace("T", " ") : "从未运行";
+  return value ? formatDateTime(value) : "从未运行";
+}
+
+// 订阅快照里保存的是 KeepRisk 的信息类型码（1/2/3），展示时转成人话。
+const INFO_TYPE_LABELS: Record<string, string> = {
+  "1": "招标",
+  "2": "拟建",
+  "3": "中标",
+  tender: "招标",
+  planned: "拟建",
+  award: "中标",
+  other: "其他",
+};
+
+function describeInfoTypes(codes: string[]): string {
+  const labels = codes.map((code) => INFO_TYPE_LABELS[code] ?? code);
+  const known = Object.values(INFO_TYPE_LABELS).slice(0, 3);
+  if (labels.length === 3 && known.every((label) => labels.includes(label))) {
+    return "全部类型";
+  }
+  return labels.join("/");
 }
 
 function describeQuery(query: OpportunitySubscription["query_json"]): string {
   const parts: string[] = [];
   if (query.keywords?.length) parts.push(`关键词 ${query.keywords.join("、")}`);
-  if (query.info_types?.length) parts.push(`类型 ${query.info_types.join("/")}`);
+  if (query.info_types?.length) parts.push(`类型 ${describeInfoTypes(query.info_types)}`);
   if (query.industry_list?.length) parts.push(`行业 ${query.industry_list.join("、")}`);
   if (query.budget_min || query.budget_max) {
     parts.push(`预算 ${query.budget_min ?? "—"}~${query.budget_max ?? "—"}`);
@@ -63,6 +86,12 @@ export function OpportunitySubscriptions({ defaults }: { defaults: FilterSnapsho
       apiFetch<ListResponse<OpportunitySubscription>>("/opportunity-subscriptions"),
   });
 
+  // 列表页的「覆盖诊断」按订阅数统计，订阅增删改后必须一起刷新，否则会显示旧的 0 个启用订阅。
+  const refreshSubscriptions = () => {
+    queryClient.invalidateQueries({ queryKey: ["opportunity-subscriptions"] });
+    queryClient.invalidateQueries({ queryKey: ["opportunity-coverage"] });
+  };
+
   const create = useMutation({
     mutationFn: () =>
       apiFetch<OpportunitySubscription>("/opportunity-subscriptions", {
@@ -76,7 +105,7 @@ export function OpportunitySubscriptions({ defaults }: { defaults: FilterSnapsho
     onSuccess: () => {
       setName("");
       setMessage(null);
-      queryClient.invalidateQueries({ queryKey: ["opportunity-subscriptions"] });
+      refreshSubscriptions();
     },
     onError: (error) => setMessage(error instanceof Error ? error.message : "订阅创建失败"),
   });
@@ -87,14 +116,14 @@ export function OpportunitySubscriptions({ defaults }: { defaults: FilterSnapsho
         method: "PATCH",
         body: JSON.stringify({ enabled }),
       }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["opportunity-subscriptions"] }),
+    onSuccess: refreshSubscriptions,
     onError: (error) => setMessage(error instanceof Error ? error.message : "订阅更新失败"),
   });
 
   const remove = useMutation({
     mutationFn: (id: string) =>
       apiFetch<{ deleted: boolean }>(`/opportunity-subscriptions/${id}`, { method: "DELETE" }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["opportunity-subscriptions"] }),
+    onSuccess: refreshSubscriptions,
     onError: (error) =>
       setMessage(error instanceof Error ? error.message : "删除订阅失败，请重试"),
   });
@@ -105,14 +134,11 @@ export function OpportunitySubscriptions({ defaults }: { defaults: FilterSnapsho
     onSuccess: (run) => {
       setMessage(
         run.status === "succeeded"
-          ? `立即同步完成：抓取 ${run.rows_fetched} 条，新增 ${run.rows_new} 条。${
-              run.warnings.length
-                ? ` 告警 ${run.warnings.length} 条（${[...new Set(run.warnings.map((w) => w.code))].join("、")}）。`
-                : ""
-            }`
-          : `立即同步失败：${run.error_code ?? run.status} ${run.error_message ?? ""}`,
+          ? `立即同步完成：抓取 ${run.rows_fetched} 条，新增 ${run.rows_new} 条。${formatSyncWarnings(run.warnings)}`
+          : `立即同步失败：${run.error_code ? formatErrorCode(run.error_code) : "未知错误"} ${run.error_message ?? ""}`,
       );
       queryClient.invalidateQueries({ queryKey: ["opportunity-subscriptions"] });
+      queryClient.invalidateQueries({ queryKey: ["opportunity-coverage"] });
       queryClient.invalidateQueries({ queryKey: ["opportunities"] });
       queryClient.invalidateQueries({ queryKey: ["notifications"] });
     },
@@ -197,6 +223,12 @@ export function OpportunitySubscriptions({ defaults }: { defaults: FilterSnapsho
                   {describeQuery(item.query_json)} · 每 {item.interval_minutes} 分钟 ·{" "}
                   {formatRun(item.last_run_at)}
                 </p>
+                {/* 限流退避期间不会按间隔自动跑，界面必须说明原因与预计恢复时间。 */}
+                {item.backoff_until ? (
+                  <p className="mt-0.5 text-xs text-amber-700">
+                    上游限流退避中，预计 {formatDateTime(item.backoff_until)} 后自动重试
+                  </p>
+                ) : null}
               </div>
               <Badge tone={item.enabled ? "green" : "slate"}>
                 {item.enabled ? "启用中" : "已停用"}

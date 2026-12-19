@@ -27,17 +27,17 @@ function thresholdText(item: BidRiskItem): string | null {
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
-function FlagRow({ label, value, good }: { label: string; value: string; good: boolean }) {
+function FlagRow({ label, value, good }: { label: string; value: string; good?: boolean }) {
   return (
     <div className="flex items-center justify-between gap-3 border-b border-slate-100 py-2 last:border-0">
       <span className="text-xs text-slate-500">{label}</span>
-      <Badge tone={good ? "green" : "rose"}>{value}</Badge>
+      <Badge tone={good == null ? "amber" : good ? "green" : "rose"}>{value}</Badge>
     </div>
   );
 }
 
 export function BidRiskPanel({ risks }: { risks?: BidRisks }) {
-  if (!risks || risks.items.length === 0) {
+  if (!risks || (!risks.items.length && !risks.flags.consortium_allowed && !risks.flags.sme_unrestricted)) {
     return (
       <Card>
         <div className="mb-3 flex items-center justify-between">
@@ -51,6 +51,7 @@ export function BidRiskPanel({ risks }: { risks?: BidRisks }) {
   const blockerItems = risks.items.filter((item) => item.level === "blocker");
   const otherItems = risks.items.filter((item) => item.level !== "blocker");
   const flags = risks.flags;
+  const rejected = risks.items.some((item) => item.code === "consortium_rejected");
   const mustBring = risks.must_bring ?? [];
 
   return (
@@ -165,8 +166,8 @@ export function BidRiskPanel({ risks }: { risks?: BidRisks }) {
         <p className="mb-1 text-xs font-medium text-slate-700">关键判定</p>
         <FlagRow
           label="是否接受联合体"
-          value={flags.consortium_allowed ? "接受" : "不接受"}
-          good={flags.consortium_allowed}
+          value={rejected ? "不接受" : flags.consortium_allowed ? "接受" : "待核对原文"}
+          good={rejected ? false : flags.consortium_allowed || undefined}
         />
         <FlagRow
           label="分公司可否使用总公司资质"
@@ -175,8 +176,8 @@ export function BidRiskPanel({ risks }: { risks?: BidRisks }) {
         />
         <FlagRow
           label="是否专门面向中小企业"
-          value={flags.sme_only ? "是（需声明函）" : "否"}
-          good={!flags.sme_only}
+          value={flags.sme_only ? "是" : flags.sme_unrestricted ? "否" : "待核对原文"}
+          good={flags.sme_only ? false : flags.sme_unrestricted || undefined}
         />
         <FlagRow
           label="是否需现场核验原件"

@@ -28,6 +28,10 @@ import {
 import { PlatformHintCard } from "@/components/platform-hint-card";
 import { apiFetch } from "@/lib/api";
 import { hasPermission, useAuthStore } from "@/lib/auth-store";
+import { decisionStatusLabel } from "@/lib/bid-status-labels";
+import { deadlineUrgency, formatDate } from "@/lib/datetime";
+import { projectStatusLabel } from "@/lib/project-status";
+import { pcodeLabel } from "@/lib/source-labels";
 import type { BidAnalytics, DataOps, Project } from "@/lib/types";
 
 type AiStatus = {
@@ -61,6 +65,8 @@ function money(value: string | number | null | undefined): string {
 export default function DashboardPage() {
   const user = useAuthStore((state) => state.user);
   const canProjects = hasPermission(user?.permissions, "project:read");
+  const canBrowse = hasPermission(user?.permissions, "opportunity:read");
+  const canAssets = hasPermission(user?.permissions, "asset:read");
   const canAudit = hasPermission(user?.permissions, "audit:read");
 
   const projects = useQuery({
@@ -100,21 +106,21 @@ export default function DashboardPage() {
             <p className="mono-label text-aurora-400">COMMAND DECK / {user?.tenant_name ?? "WORKSPACE"}</p>
             <h1 className="mt-3 text-3xl font-semibold tracking-tight">指挥台</h1>
             <p className="mt-2 max-w-xl text-sm leading-6 text-slate-400">
-              从真实商机到可提交标书，一条可追踪、可复核、可复盘的生产链路。
+              {canProjects ? "跟进投标项目，核对交标清单，记录投标结果。" : "根据当前账号权限选择工作入口。"}
             </p>
             <div className="mt-5 flex flex-wrap gap-2">
-              <Link
+              {canProjects && <Link
                 href="/projects"
                 className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-electric-500 to-electric-600 px-4 py-2 text-sm font-medium text-white shadow-glow"
               >
                 进入投标项目 <ArrowRight size={15} />
-              </Link>
-              <Link
+              </Link>}
+              {canBrowse && <Link
                 href="/opportunities"
                 className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-4 py-2 text-sm text-slate-300 hover:bg-white/[0.08]"
               >
                 浏览机会 <Radar size={15} />
-              </Link>
+              </Link>}
             </div>
           </div>
           <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] p-4 text-xs">
@@ -142,7 +148,7 @@ export default function DashboardPage() {
         <PlatformHintCard />
       ) : (
         <>
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
             {projects.isError || analytics.isError || (canAudit && dataOps.isError) ? (
               <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 sm:col-span-2 xl:col-span-4">
                 部分看板数据加载失败（项目{projects.isError ? "失败" : "正常"}、复盘
@@ -239,8 +245,8 @@ export default function DashboardPage() {
                 ) : recent.length === 0 ? (
                   <EmptyState
                     text="还没有投标项目。"
-                    hint="投标项目是从商机转来的：先去机会中心挑一条值得投的商机，在详情里点「转为投标项目」。"
-                    action={
+                    hint={canBrowse ? "可从机会中心选择商机，或在投标项目页手工立项。" : "请联系项目负责人确认项目安排。"}
+                    action={canBrowse &&
                       <Link
                         href="/opportunities"
                         className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-electric-500 to-electric-600 px-3.5 py-2 text-sm font-medium text-white shadow-[0_12px_30px_-16px_rgba(99,102,241,0.9)]"
@@ -255,9 +261,9 @@ export default function DashboardPage() {
                       <thead className="border-b border-slate-200 text-left text-[11px] uppercase tracking-wide text-slate-400">
                         <tr>
                           <th className="py-2 pr-3">项目</th>
-                          <th className="py-2 pr-3">状态</th>
-                          <th className="py-2 pr-3">决策</th>
-                          <th className="py-2">截止</th>
+                          <th className="whitespace-nowrap py-2 pr-3">状态</th>
+                          <th className="whitespace-nowrap py-2 pr-3">决策</th>
+                          <th className="whitespace-nowrap py-2">截止</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
@@ -272,16 +278,26 @@ export default function DashboardPage() {
                               </Link>
                               <p className="text-[11px] text-slate-400">{project.code ?? "—"}</p>
                             </td>
-                            <td className="py-3 pr-3">
-                              <Badge tone={statusTone(project.status)}>{project.status}</Badge>
+                            <td className="whitespace-nowrap py-3 pr-3">
+                              <Badge tone={statusTone(project.status)}>
+                                {projectStatusLabel(project.status)}
+                              </Badge>
                             </td>
-                            <td className="py-3 pr-3 text-slate-500">
-                              {project.decision_status ?? "未决策"}
+                            <td className="whitespace-nowrap py-3 pr-3 text-slate-500">
+                              {project.decision_status
+                                ? decisionStatusLabel(project.decision_status)
+                                : "未决策"}
                             </td>
-                            <td className="py-3 text-slate-500">
-                              {project.bid_deadline
-                                ? project.bid_deadline.slice(0, 10)
-                                : "—"}
+                            <td className="whitespace-nowrap py-3 text-slate-500">
+                              <span className="inline-flex items-center gap-1.5">
+                                {formatDate(project.bid_deadline)}
+                                {(() => {
+                                  const urgency = deadlineUrgency(project.bid_deadline, project.status);
+                                  return urgency ? (
+                                    <Badge tone={urgency.tone}>{urgency.label}</Badge>
+                                  ) : null;
+                                })()}
+                              </span>
                             </td>
                           </tr>
                         ))}
@@ -347,29 +363,41 @@ export default function DashboardPage() {
                     <div className="mt-3 space-y-2">
                       {(dataOps.data?.sources ?? []).slice(0, 3).map((source) => (
                         <div key={`${source.source}-${source.pcode}`} className="flex items-center justify-between text-xs">
-                          <span className="text-slate-500">{source.pcode}</span>
-                          <span className={source.failed > 0 ? "text-rose-600" : "text-emerald-600"}>
-                            成功率 {source.success_rate}%
+                          <span className="text-slate-500" title={source.pcode}>
+                            {pcodeLabel(source.pcode)}
+                          </span>
+                          <span
+                            className={
+                              source.failed > 0
+                                ? "text-rose-600"
+                                : (source.not_started ?? 0) > 0
+                                  ? "text-amber-700"
+                                  : "text-emerald-600"
+                            }
+                          >
+                            {(source.not_started ?? 0) > 0 && !source.failed
+                              ? `未发起 ${source.not_started}`
+                              : `成功率 ${source.success_rate}%`}
                           </span>
                         </div>
                       ))}
                     </div>
                   </>
                 )}
-                <Link href="/data-ops" className="mt-3 inline-flex text-xs font-medium text-electric-600">
+                {canAudit && <Link href="/data-ops" className="mt-3 inline-flex text-xs font-medium text-electric-600">
                   打开数据运营
-                </Link>
+                </Link>}
               </Card>
 
               <Card className="p-5">
                 <h2 className="text-sm font-semibold">快捷入口</h2>
                 <div className="mt-3 grid grid-cols-2 gap-2">
                   {[
-                    { href: "/opportunities", label: "找商机", icon: <Radar size={15} /> },
-                    { href: "/assets", label: "企业资产", icon: <Building2 size={15} /> },
-                    { href: "/projects", label: "投标项目", icon: <FileText size={15} /> },
-                    { href: "/audit", label: "审计日志", icon: <ShieldCheck size={15} /> },
-                  ].map((item) => (
+                    { href: "/opportunities", label: "找商机", icon: <Radar size={15} />, visible: canBrowse },
+                    { href: "/assets", label: "企业资产", icon: <Building2 size={15} />, visible: canAssets },
+                    { href: "/projects", label: "投标项目", icon: <FileText size={15} />, visible: canProjects },
+                    { href: "/audit", label: "审计日志", icon: <ShieldCheck size={15} />, visible: canAudit },
+                  ].filter((item) => item.visible).map((item) => (
                     <Link
                       key={item.href}
                       href={item.href}

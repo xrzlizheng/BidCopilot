@@ -146,7 +146,12 @@ fi
 cd /opt/bidcopilot/backend
 # K8s 形态由 initContainer（首次安装）与 migration Job（升级/existingSecret）执行迁移，避免多副本重复升级。
 if [ "${BIDCOPILOT_SKIP_MIGRATE:-0}" != "1" ]; then
-  alembic upgrade head
+  # 迁移失败要有一句明确标识 + 独立退出码：否则日志里只有裸 traceback，
+  # 运维无法区分「迁移失败 / 后端没起来 / 前端没起来」。
+  if ! alembic upgrade head; then
+    echo "database migration failed (alembic upgrade head); container will exit with code 2" >&2
+    exit 2
+  fi
 fi
 # 演示种子一律显式开启（BIDCOPILOT_SEED_DEMO=1），避免默认交付机留下已知口令账号；
 # 开启时口令必须显式提供，不再内置弱默认口令。
@@ -163,17 +168,6 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000 >/data/backend.log 2>&1 &
 cd /opt/bidcopilot/frontend
 node node_modules/next/dist/bin/next start -H 127.0.0.1 -p 3000 >/data/frontend.log 2>&1 &
 
-for _ in $(seq 1 60); do
-  if curl -fsS http://127.0.0.1:8000/healthz >/dev/null 2>&1; then break; fi
-  sleep 0.5
-done
-for _ in $(seq 1 60); do
-  if curl -fsS http://127.0.0.1:3000/login >/dev/null 2>&1; then break; fi
-  sleep 0.5
-done
-
-nginx -g 'daemon off;' &
-
 cleanup() {
   pkill -f 'next start' || true
   pkill -f 'uvicorn app.main:app' || true
@@ -184,5 +178,31 @@ cleanup() {
   fi
 }
 trap cleanup EXIT INT TERM
+
+backend_ok=0
+for _ in $(seq 1 60); do
+  if curl -fsS http://127.0.0.1:8000/healthz >/dev/null 2>&1; then backend_ok=1; break; fi
+  sleep 0.5
+done
+frontend_ok=0
+for _ in $(seq 1 60); do
+  if curl -fsS http://127.0.0.1:3000/login >/dev/null 2>&1; then frontend_ok=1; break; fi
+  sleep 0.5
+done
+
+# 启动失败时把子进程日志尾部打到容器日志里：否则 docker logs 只有一句
+# 「Cluster is not running」，真正的异常藏在 /data/*.log，排障要进数据卷翻。
+if [ "$backend_ok" != "1" ]; then
+  echo "backend did not become healthy; last 40 lines of /data/backend.log:" >&2
+  tail -n 40 /data/backend.log >&2 || true
+  exit 3
+fi
+if [ "$frontend_ok" != "1" ]; then
+  echo "frontend did not become healthy; last 40 lines of /data/frontend.log:" >&2
+  tail -n 40 /data/frontend.log >&2 || true
+  exit 4
+fi
+
+nginx -g 'daemon off;' &
 
 wait -n

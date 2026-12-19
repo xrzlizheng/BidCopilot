@@ -68,7 +68,7 @@ async def login(
     if user is None:
         await record_login_failure(ip, email)
         raise UnauthorizedError("用户不可用")
-    await reset_login_failures(email, ip)
+    await reset_login_failures(email, ip=ip)
 
     access_token = create_access_token(
         user_id=user.id,

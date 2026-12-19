@@ -625,6 +625,9 @@ async def test_manual_run_survives_bookkeeping_failure(monkeypatch) -> None:
         raise RuntimeError("cost ledger unavailable")
 
     monkeypatch.setattr("app.modules.opportunities.subscriptions.record_gateway_call", _explode)
+    # 同步服务现在在拿到订单号后立刻先记一次账（缩小「配额扣了但台账没写」的窗口），
+    # 这条用例要覆盖的是「记账彻底失败也不 500」，所以两处都要打断。
+    monkeypatch.setattr("app.modules.opportunities.sync.record_gateway_call", _explode)
     try:
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"

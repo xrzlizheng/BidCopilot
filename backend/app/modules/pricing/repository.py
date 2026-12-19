@@ -1,7 +1,13 @@
 from app.db.repository import TenantRepository
 from app.modules.opportunities.models import AwardRecord, Opportunity
 from app.modules.pricing.models import PriceQuote, PriceStrategy
-from app.modules.projects.models import BidDecisionRun, BidProject, BidResult
+from app.modules.projects.models import (
+    BidCommitment,
+    BidDecisionRun,
+    BidProject,
+    BidResult,
+    TenderConstraint,
+)
 from app.modules.system.models import TenantSetting
 
 
@@ -27,6 +33,14 @@ class PricingBidDecisionRunRepository(TenantRepository[BidDecisionRun]):
 
 class PricingProjectRepository(TenantRepository[BidProject]):
     model = BidProject
+
+
+class PricingConstraintRepository(TenantRepository[TenderConstraint]):
+    model = TenderConstraint
+
+
+class PricingCommitmentRepository(TenantRepository[BidCommitment]):
+    model = BidCommitment
 
 
 class PricingAwardRepository(TenantRepository[AwardRecord]):

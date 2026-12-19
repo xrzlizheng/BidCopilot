@@ -24,6 +24,8 @@ from app.modules.knowledge.access import (
     filter_documents,
 )
 from app.modules.knowledge.models import KnowledgeChunk, KnowledgeDocument, KnowledgeImage
+from app.modules.pricing.models import PriceQuote
+from app.modules.pricing.repository import PriceQuoteRepository
 from app.modules.projects.export_branding import branding_for_project
 from app.modules.projects.models import ComplianceResponse, TenderDocument
 from app.modules.projects.service import (
@@ -143,6 +145,11 @@ async def scan_project(
     ]
 
     document = build_docx_document(project, sections)
+    # 导出链路会统一清空 docx 核心属性（generation.service.export_docx）；
+    # 预检必须针对同一个产物，否则会报出导出后并不存在的元数据问题。
+    _props = document.core_properties
+    for _field in ("author", "last_modified_by", "comments", "category", "subject", "keywords"):
+        setattr(_props, _field, "")
     buffer = BytesIO()
     document.save(buffer)
     docx_bytes = buffer.getvalue()
@@ -214,6 +221,16 @@ async def scan_project(
     ).scalar_one_or_none()
     final_assembly = dict(final_doc.assembly_meta or {}) if final_doc else {}
 
+    latest_quote = (
+        await session.execute(
+            PriceQuoteRepository(session, tenant_id)
+            .scoped(select(PriceQuote))
+            .where(PriceQuote.project_id == project.id)
+            .order_by(PriceQuote.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
     context = ComplianceContext(
         project=project,
         payload=payload,
@@ -231,6 +248,7 @@ async def scan_project(
         responses=responses,
         cost_model=cost_model,
         final_assembly=final_assembly,
+        latest_quote_amount=latest_quote.total_amount if latest_quote is not None else None,
     )
     finding_dicts = evaluate(rules, context)
     hard = sum(1 for finding in finding_dicts if finding["finding_type"] == "HARD")
@@ -386,10 +404,10 @@ async def redact_findings_for_user(
 
 async def latest_report(
     session: AsyncSession, tenant_id: UUID, project_id: UUID
-) -> tuple[ComplianceReport, list[Finding]]:
+) -> tuple[ComplianceReport | None, list[Finding]]:
     reports = await list_reports(session, tenant_id, project_id)
     if not reports:
-        raise NotFoundError("合规预检报告不存在")
+        return None, []
     return await get_report(session, tenant_id, reports[0].id)
 
 

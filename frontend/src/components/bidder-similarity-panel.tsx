@@ -58,6 +58,29 @@ function LevelBadge({ level }: { level: "high" | "medium" | "low" }) {
   );
 }
 
+const EXCERPT_PREVIEW = 160;
+
+/** 共同片段可能很长：默认截断，需要时展开，避免整页被一段文本占满。 */
+function Excerpt({ label, text }: { label: string; text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const truncated = text.length > EXCERPT_PREVIEW;
+  const shown = truncated && !expanded ? `${text.slice(0, EXCERPT_PREVIEW)}…` : text;
+  return (
+    <span className="mt-1 block text-slate-600">
+      {label}：{shown}
+      {truncated ? (
+        <button
+          type="button"
+          className="ml-1 text-aurora-600 hover:underline"
+          onClick={() => setExpanded((value) => !value)}
+        >
+          {expanded ? "收起" : "展开全文"}
+        </button>
+      ) : null}
+    </span>
+  );
+}
+
 /**
  * 跨投标人雷同自查（交标前合规终检）。
  *
@@ -122,7 +145,7 @@ export function BidderSimilarityPanel() {
         <div className="mt-4">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
             <Badge tone={similarity.status === "warning" ? "amber" : "green"}>
-              {similarity.status}
+              {similarity.status === "warning" ? "需复核" : "正常"}
             </Badge>
             <span>{similarity.summary.files} 份文件</span>
             <span>· 字面高相似 {similarity.summary.high} 对</span>
@@ -172,14 +195,14 @@ export function BidderSimilarityPanel() {
                 ) : null}
 
                 {pair.common_excerpt ? (
-                  <p className="mt-1 text-slate-600">字面共同片段：{pair.common_excerpt}</p>
+                  <Excerpt label="字面共同片段" text={pair.common_excerpt} />
                 ) : null}
 
                 {pair.semantic_evidence.shared_excerpts.length > 0 ? (
                   <ul className="mt-1 space-y-1 text-slate-600">
                     {pair.semantic_evidence.shared_excerpts.map((excerpt, index) => (
                       <li key={`${pair.left}-${pair.right}-excerpt-${index}`}>
-                        共同片段：{excerpt}
+                        <Excerpt label="共同片段" text={excerpt} />
                       </li>
                     ))}
                   </ul>

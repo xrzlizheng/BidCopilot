@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ValidationAppError
 from app.db.repository import TenantRepository
+from app.modules.notifications import webhooks
 from app.modules.projects.models import BidResult
 from app.modules.projects.schemas import BidResultUpsert
 from app.modules.projects.service import (
@@ -39,7 +40,10 @@ async def record_result(
     user_id: UUID,
     body: BidResultUpsert,
 ) -> BidResult:
+    if body.outcome == "lost" and not (body.loss_reason or (body.notes or "").strip()):
+        raise ValidationAppError("未中标复盘必须选择失标原因或填写复盘说明")
     project = await get_project(session, tenant_id, project_id)
+    previous_status = project.status
     row = (
         await session.execute(
             select(BidResult).where(
@@ -70,6 +74,14 @@ async def record_result(
     project.status = body.outcome
     await session.commit()
     await session.refresh(row)
+    if previous_status != body.outcome:
+        webhooks.notify_project_status_changed(
+            tenant_id,
+            project_id=project.id,
+            from_status=previous_status,
+            to_status=body.outcome,
+            reason=body.loss_reason or body.notes,
+        )
     return row
 
 

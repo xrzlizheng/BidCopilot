@@ -15,7 +15,7 @@ def sample_tender_docx() -> bytes:
     document = Document()
     document.add_heading("第一章 招标公告", level=1)
     document.add_paragraph("本项目最高限价为 1,200,000 元。")
-    document.add_paragraph("投标截止时间为 2026年11月10日 09:00。")
+    document.add_paragraph("投标截止时间为 2099年12月31日 09:00。")
     document.add_paragraph("未提供有效营业执照的投标将被否决。")
     document.add_paragraph("投标人须具备涉密信息系统集成乙级及以上资质。")
     document.add_paragraph("项目经理须具备 PMP 证书。")
@@ -47,7 +47,7 @@ def sample_tender_docx_merged_scoring() -> bytes:
     document.add_heading("第一章 公开招标采购公告", level=1)
     document.add_paragraph("预算金额（元）：1559100")
     document.add_paragraph("最高限价（元）：1559100")
-    document.add_paragraph("投标截止时间为 2026年11月10日 09:00。")
+    document.add_paragraph("投标截止时间为 2099年12月31日 09:00。")
     document.add_paragraph("预算金额未达100万元的采购项目，由采购人处理采购争议。")
     table = document.add_table(rows=5, cols=4)
     header = ("序号", "评审内容", "评审细则", "分值")
@@ -88,6 +88,10 @@ async def seed_tenant_user(
             )
             session.add(role)
             await session.flush()
+        else:
+            spec = SYSTEM_ROLES[role_code]
+            role.name = spec["name"]
+            role.permissions = list(spec["permissions"])
         if tenant_id is None:
             slug = f"{label}-{uuid4().hex[:10]}"
             tenant = Tenant(name=label, slug=slug, kind="customer")

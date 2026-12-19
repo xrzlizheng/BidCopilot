@@ -158,6 +158,21 @@ async def create_record(
     return record
 
 
+def diff_record_fields(record: Any, payload: ContractRecordUpdate) -> dict[str, list[str | None]]:
+    """审计用：给出本次修改的字段级 before/after。
+
+    只记录真正变化的标量字段，避免审计里出现大量 `字段: [x, x]` 噪声。
+    """
+    changes: dict[str, list[str | None]] = {}
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        before = getattr(record, field, None)
+        before_text = None if before is None else str(before)
+        after_text = None if value is None else str(value)
+        if before_text != after_text:
+            changes[field] = [before_text, after_text]
+    return changes
+
+
 async def update_record(
     session: AsyncSession,
     *,

@@ -53,6 +53,7 @@ export type Award = {
 };
 
 export type OpportunityDetail = OpportunityListItem & {
+  linked_project_id?: string | null;
   content_html: string | null;
   content_text: string | null;
   content_fetched_at: string | null;
@@ -111,6 +112,8 @@ export type OpportunitySubscription = {
   last_run_at: string | null;
   last_sync_run_id: string | null;
   created_at: string;
+  // 上游限流退避中时的预计恢复时间（后端计算）。
+  backoff_until?: string | null;
 };
 
 export type NotificationItem = {
@@ -325,6 +328,8 @@ export type Project = {
   decision_json: Record<string, unknown>;
   template_code?: string | null;
   format_code?: string | null;
+  /** 只读派生：来自来源商机的行业标签（项目表没有行业列）。 */
+  source_industry?: string[];
   created_at: string;
 };
 
@@ -447,6 +452,8 @@ export type DataOps = {
     charged_calls: number;
     failed_calls: number;
     rows: number;
+    // 接入未配置导致的失败调用：没有真正打到网关，单独计数、不计入上方三项。
+    config_missing_calls?: number;
     by_pcode: {
       pcode: string;
       calls: number;
@@ -471,11 +478,19 @@ export type DataOps = {
     runs: number;
     succeeded: number;
     failed: number;
+    // 接入未配置等未发起网关调用的同步记录，单独计数。
+    not_started?: number;
+    // 真正发起过网关调用的次数（succeeded + failed）。
+    attempted?: number;
+    in_flight?: number;
     success_rate: number;
     last_status: string | null;
     last_error: string | null;
     last_failed_error: string | null;
     last_failed_at: string | null;
+    last_not_started_error?: string | null;
+    last_not_started_at?: string | null;
+    last_failed_run_id?: string | null;
     last_run_at: string | null;
   }[];
 };
@@ -543,6 +558,7 @@ export type BidRisks = {
     consortium_allowed: boolean;
     branch_allowed: boolean;
     sme_only: boolean;
+    sme_unrestricted?: boolean;
     original_required: boolean;
     credit_query_required: boolean;
   };
@@ -657,6 +673,7 @@ export type DecisionCard = {
   computed_status: string;
   status: string;
   human_status: string | null;
+  profile_snapshot?: { bid_deadline?: string | null } | null;
   dimensions: DecisionDimension[];
   vetoes: DecisionVeto[];
   thresholds: Record<string, unknown>;
@@ -828,6 +845,7 @@ export type WorkspaceStage = {
 
 export type WorkspaceInfo = {
   project_id: string;
+  readiness?: ReadinessResponse["summary"] | null;
   template_code: string | null;
   format_code: string | null;
   template_name: string | null;
@@ -984,6 +1002,10 @@ export type AuditEvent = {
 export type AuditVerify = {
   valid: boolean;
   events: number;
+  first_bad_seq?: number | null;
+  missing_seq_ranges?: [number, number][];
+  missing_seqs?: number[];
+  missing_seqs_truncated?: boolean;
 };
 
 export type KnowledgeDocument = {

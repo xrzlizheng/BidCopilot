@@ -107,6 +107,9 @@ async def test_auto_match_persists_settings_and_idempotent_project() -> None:
             )
             assert second.status_code == 200, second.text
             assert second.json()["project_id"] == body["project_id"]
+            # 重算响应必须是 upsert 之后的值（RETURNING 命中 identity map 时容易把旧值返回给前端，
+            # 表现为点了「重算」但「计算于」时间不动）。严格比较：第二次必须更晚。
+            assert second.json()["computed_at"] > body["computed_at"]
 
             stored = await client.get(
                 f"/api/v1/opportunities/{opportunity_id}/match", headers=headers

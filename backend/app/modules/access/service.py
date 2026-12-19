@@ -45,7 +45,7 @@ class AuthzService:
         decision = cls.can_capability(principal, capability)
         if not decision.allow:
             raise ForbiddenError(
-                f"missing permission: {capability}",
+                f"缺少权限：{capability}",
                 code=decision.reason_code or "forbidden",
             )
 

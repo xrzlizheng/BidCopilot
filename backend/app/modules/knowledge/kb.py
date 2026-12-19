@@ -36,6 +36,7 @@ from app.modules.knowledge.models import (
     KnowledgeDocument,
     KnowledgeImage,
 )
+from app.modules.tender.ocr import OcrConfigError, OcrError, OcrProvider, ocr_document
 from app.modules.tender.parser import (
     Block,
     ScannedDocumentError,
@@ -272,6 +273,7 @@ async def ingest_document(
     filename: str,
     content_type: str | None,
     content: bytes,
+    ocr_provider: OcrProvider | None = None,
 ) -> KnowledgeDocument:
     if len(content) > MAX_DOCUMENT_BYTES:
         raise ValidationAppError("文件大小超过 20MB 上限")
@@ -285,7 +287,22 @@ async def ingest_document(
     except UnsupportedDocumentError as exc:
         raise ValidationAppError(str(exc)) from exc
     except ScannedDocumentError as exc:
-        raise ValidationAppError("扫描版 PDF 需要先配置 OCR 服务") from exc
+        if ocr_provider is None:
+            raise ValidationAppError("扫描版 PDF 需要先配置 OCR 服务") from exc
+        try:
+            parsed_doc, _ = await ocr_document(
+                ocr_provider,
+                content,
+                safe_name,
+                max_pages=get_settings().MINIMAX_OCR_MAX_PAGES,
+            )
+        except OcrConfigError as ocr_exc:
+            raise ValidationAppError("扫描版 PDF 需要先配置 OCR 服务") from ocr_exc
+        except OcrError as ocr_exc:
+            raise ValidationAppError(f"扫描版 PDF OCR 识别失败：{ocr_exc}") from ocr_exc
+        text = _block_text(parsed_doc.blocks)[:200_000]
+        if not text.strip():
+            raise ValidationAppError("OCR 未识别出有效文本") from exc
     try:
         store = build_snapshot_store(get_settings())
         object_ref = await store.put_bytes(
